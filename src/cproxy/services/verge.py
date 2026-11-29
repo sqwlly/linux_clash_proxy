@@ -536,11 +536,17 @@ def try_hot_reload_verge_runtime(
                 f"fs.writeFileSync({json.dumps(str(out_json))}, JSON.stringify(cfg));\n",
                 encoding="utf-8",
             )
+            node_run_kwargs: dict[str, Any] = {}
+            if sys.platform == "win32":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                if flags:
+                    node_run_kwargs["creationflags"] = flags
             subprocess.run(
                 [node_bin, str(runner_js)],
                 check=True,
                 capture_output=True,
                 timeout=15.0,
+                **node_run_kwargs,
             )
             new_cfg = json.loads(out_json.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -1488,6 +1494,8 @@ def _probe_user_systemd_timers(paths: AppPaths) -> tuple[list[str], list[str]]:
         return [], []
     if paths.config_dir != default_paths().config_dir:
         return installed, []
+    if sys.platform == "win32":
+        return installed, []
     try:
         proc = subprocess.run(
             ["systemctl", "--user", "is-active", *installed],
@@ -1515,6 +1523,8 @@ def _probe_systemd_timer_schedule(paths: AppPaths, now: float) -> dict[str, dict
     if not any((user_systemd_dir / t).is_file() for t in USER_SYSTEMD_TIMERS):
         return {}
     if paths.config_dir != default_paths().config_dir:
+        return {}
+    if sys.platform == "win32":
         return {}
     schedule: dict[str, dict[str, Any]] = {}
     try:

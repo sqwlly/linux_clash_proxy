@@ -2520,3 +2520,75 @@ def test_probe_paths_context_is_thread_isolated(tmp_path):
     assert results == {"a": True, "b": False}
 
 
+def test_windows_background_subprocesses_never_spawn_console_window(tmp_path, monkeypatch):
+    """验证 Windows 下后台热重载 node、ss 探测与脚本安装路径均避免弹出控制台窗口。"""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    import yaml
+
+    from cproxy.backend.api import APIBackend, ProxyGroup
+    from cproxy.services import ai_watch as ai_watch_mod
+    from cproxy.services import verge as verge_mod
+
+    paths = _paths(tmp_path)
+    verge_dir = tmp_path / "verge"
+    (verge_dir / "profiles").mkdir(parents=True)
+    verge_mod.inject_verge_global_script(verge_dir)
+    (verge_dir / "clash-verge.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "mixed-port": 7897,
+                "proxies": [{"name": "🇺🇸 US 01", "type": "ss", "server": "1.1.1.1", "port": 443}],
+                "proxy-groups": [{"name": "Proxy", "type": "select", "proxies": ["🇺🇸 US 01"]}],
+                "rules": ["MATCH,Proxy"],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(shutil, "which", lambda name: "node.exe" if name == "node" else None)
+    monkeypatch.setattr(verge_mod.sys, "platform", "win32")
+    monkeypatch.setattr(ai_watch_mod.sys, "platform", "win32")
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+
+    monkeypatch.setattr(
+        APIBackend,
+        "get_groups",
+        lambda self: {
+            "AI-MANUAL": ProxyGroup(name="AI-MANUAL", type="Fallback", current="🇺🇸 US 01", candidates=["🇺🇸 US 01"]),
+        },
+    )
+    monkeypatch.setattr(APIBackend, "selector_now", lambda self: {})
+    monkeypatch.setattr(APIBackend, "request", lambda self, *a, **kw: {})
+    monkeypatch.setattr(APIBackend, "restore_selectors", lambda self, *a, **kw: None)
+    monkeypatch.setattr(APIBackend, "delay_test", lambda self, *a, **kw: {"delay": 1})
+
+    captured_node_kwargs: list[dict[str, object]] = []
+
+    def _fake_run(cmd, **kwargs):
+        captured_node_kwargs.append(dict(kwargs))
+        runner_path = Path(cmd[1])
+        out_path = runner_path.parent / "out.json"
+        in_path = runner_path.parent / "in.json"
+        out_path.write_text(in_path.read_text(encoding="utf-8"), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    assert verge_mod.try_hot_reload_verge_runtime(paths, verge_dir, force=True) is True
+    assert len(captured_node_kwargs) == 1
+    assert captured_node_kwargs[0].get("creationflags") == 0x08000000
+
+    # Windows 下 get_local_proxy_socket_idle_ms 直接返回空字典且不调用 subprocess.run
+    assert ai_watch_mod.get_local_proxy_socket_idle_ms(7897) == {}
+    assert len(captured_node_kwargs) == 1
+
+    ps1 = (ROOT_DIR / "scripts" / "windows" / "install-verge-task.ps1").read_text(encoding="utf-8")
+    assert "$HasPythonw" in ps1
+    assert "if (-not $HasPythonw)" in ps1
+
+
+

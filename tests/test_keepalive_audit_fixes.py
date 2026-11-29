@@ -902,12 +902,14 @@ def test_socket_idle_ms_4tuple_and_tun_missing_port_merge(
         "ESTAB 4096   1024   127.0.0.1:7890     127.0.0.1:50123\n"
         "      cubic lastsnd:1500 lastrcv:2200\n"
     )
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=ss_out),
-    )
-    parsed = ai_watch_mod.get_local_proxy_socket_idle_ms(7890)
+    with monkeypatch.context() as mp:
+        mp.setattr(ai_watch_mod.sys, "platform", "linux")
+        mp.setattr(
+            subprocess,
+            "run",
+            lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=ss_out),
+        )
+        parsed = ai_watch_mod.get_local_proxy_socket_idle_ms(7890)
     assert parsed == {"50123": (1500, 2200, 4096, 1024)}
     assert ai_watch_mod._unpack_socket_timings(parsed["50123"]) == (1500, 2200, 4096, 1024)
     assert ai_watch_mod._unpack_socket_timings((900, 1200)) == (900, 1200, 0, 0)
@@ -1344,3 +1346,50 @@ def test_ipcheck_hardening_scalars_non_dict_bound_and_errors(
         )
         with pytest.raises(ipcheck_mod.IpCheckError):
             svc.fetch_report(None, 5)
+
+
+def test_openssl_helpers_use_create_no_window_on_win32(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tls_dir = tmp_path / "tls_win_openssl"
+    tls_dir.mkdir()
+    ca_key = tls_dir / "cproxy-h2-ca.key"
+    ca_crt = tls_dir / "cproxy-h2-ca.crt"
+    leaf_key = tls_dir / "cloudcode.key"
+    leaf_crt = tls_dir / "cloudcode.crt"
+    san_marker = tls_dir / "cloudcode.sans"
+    leaf_crt.write_text("dummy", encoding="utf-8")
+    san_marker.write_text(h2_mod.LEAF_SAN_VERSION, encoding="utf-8")
+
+    captured_calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def _fake_run(cmd, **kwargs):
+        captured_calls.append((list(cmd), dict(kwargs)))
+        return SimpleNamespace(returncode=0)
+
+    real_import = __import__
+
+    def _block_crypto(name: str, *args, **kwargs):
+        if name == "cryptography" or name.startswith("cryptography."):
+            raise ImportError("simulated missing cryptography")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(h2_mod.sys, "platform", "win32")
+    monkeypatch.setattr(h2_mod.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(h2_mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr("builtins.__import__", _block_crypto)
+
+    assert h2_mod._leaf_cert_needs_renewal(leaf_crt, san_marker) is False
+    h2_mod._generate_certs_with_openssl(
+        tls_dir,
+        ca_key,
+        ca_crt,
+        leaf_key,
+        leaf_crt,
+        need_ca=True,
+        need_leaf=True,
+    )
+    assert len(captured_calls) == 4
+    for _cmd, kw in captured_calls:
+        assert kw.get("creationflags") == 0x08000000
+

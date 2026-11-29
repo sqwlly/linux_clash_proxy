@@ -11,6 +11,7 @@ import json
 import os
 import re
 import signal
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -123,6 +124,8 @@ AI_STREAM_HOSTS = frozenset(
 def get_local_proxy_socket_idle_ms(mixed_port: int = 7890) -> dict[str, Any]:
     """通过 `ss -tnpi` 获取本地代理端口（默认 :7890）各客户端源端口的
     `(lastsnd_ms, lastrcv_ms, recv_q_bytes, send_q_bytes)` 4-tuple。"""
+    if sys.platform == "win32":
+        return {}
     import subprocess
 
     try:

@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime
@@ -278,11 +279,17 @@ def send_notification(
         notify_bin = shutil.which("notify-send")
         if notify_bin:
             try:
+                notify_kwargs: dict[str, Any] = {}
+                if sys.platform == "win32":
+                    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    if flags:
+                        notify_kwargs["creationflags"] = flags
                 subprocess.run(
                     [notify_bin, title or "cproxy", message],
                     check=True,
                     capture_output=True,
                     timeout=timeout,
+                    **notify_kwargs,
                 )
                 sent = True
             except Exception as exc:

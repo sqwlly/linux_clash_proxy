@@ -63,6 +63,8 @@ def _journald_enabled(paths: AppPaths) -> bool:
 
 
 def _write_journald_event(event: dict[str, Any]) -> None:
+    if os.name == "nt":
+        return
     systemd_cat = shutil.which("systemd-cat")
     if not systemd_cat:
         return

@@ -195,6 +195,14 @@ def is_local_ca_trusted(ca_crt: Path) -> bool:
     return (ca_crt.parent / "ca-trust.installed").is_file()
 
 
+def _win_no_window_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if flags:
+            return {"creationflags": flags}
+    return {}
+
+
 def _leaf_cert_needs_renewal(leaf_crt: Path, san_marker: Path) -> bool:
     if not leaf_crt.is_file() or not san_marker.is_file():
         return True
@@ -222,6 +230,7 @@ def _leaf_cert_needs_renewal(leaf_crt: Path, san_marker: Path) -> bool:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5.0,
+            **_win_no_window_kwargs(),
         )
         return proc.returncode != 0
     except Exception:
@@ -388,6 +397,7 @@ def _generate_certs_with_openssl(
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                **_win_no_window_kwargs(),
             )
             if sys.platform != "win32":
                 os.chmod(tmp_ca_key, 0o600)
@@ -434,6 +444,7 @@ def _generate_certs_with_openssl(
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                **_win_no_window_kwargs(),
             )
             subprocess.run(
                 [
@@ -457,6 +468,7 @@ def _generate_certs_with_openssl(
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                **_win_no_window_kwargs(),
             )
             if sys.platform != "win32":
                 os.chmod(tmp_leaf_key, 0o600)

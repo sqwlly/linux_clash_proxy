@@ -94,11 +94,19 @@ if ($PythonInfo.version[0] -lt 3 -or ($PythonInfo.version[0] -eq 3 -and $PythonI
 $PythonExe = $PythonInfo.executable
 $PythonDir = Split-Path -Parent $PythonExe
 $PythonwCandidate = Join-Path $PythonDir "pythonw.exe"
+$HasPythonw = $false
 if (Test-Path $PythonwCandidate) {
     $PythonwExe = $PythonwCandidate
+    $HasPythonw = $true
 } else {
     $PwCmd = Get-Command pythonw.exe -ErrorAction SilentlyContinue
-    $PythonwExe = if ($PwCmd) { $PwCmd.Source } else { $PythonExe }
+    if ($PwCmd) {
+        $PythonwExe = $PwCmd.Source
+        $HasPythonw = $true
+    } else {
+        $PythonwExe = $PythonExe
+        Write-Warning "未找到 pythonw.exe，将回退到隐藏窗口启动方式以避免登录弹窗。"
+    }
 }
 
 # 2. 自动安装 cproxy 包
@@ -136,6 +144,10 @@ try {
 
 $RegisteredTaskOk = $false
 try {
+    if (-not $HasPythonw) {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        throw "缺少 pythonw.exe，跳过交互式计划任务注册并改用隐藏窗口回退路径"
+    }
     $Action = New-ScheduledTaskAction -Execute $DaemonExe -Argument "-m cproxy.cli verge daemon"
     $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $Settings = New-ScheduledTaskSettingsSet `
