@@ -40,7 +40,7 @@ PYTHONPATH="src" python3 -m pytest \
 | `tests/test_tui_proxies.py` | 覆盖节点切换、API 不可用、左右/escape 焦点、节点表边界 | 策略组页面核心行为稳定 |
 | `tests/test_tui_connections_providers.py` | 覆盖连接关闭、关闭全部二次确认、Provider 更新 | 连接追踪与 Provider 手动更新可操作 |
 | `tests/test_ga_readiness.py` | 覆盖 security-check、支持包脱敏、journald hook、GA artifacts、5000 connections 压力 smoke | GA readiness gate 可本地复跑 |
-| `tests/test_tui_subscriptions.py` | 覆盖订阅命令拼装、用户路径 env、临时 refresh script、URL 脱敏、输出摘要 | 订阅导入不泄漏 token，dry-run/apply 可区分 |
+| `tests/test_tui_subscriptions.py` | 覆盖原生订阅预览/应用、附加订阅挂载、URL 脱敏与输出摘要 | 订阅导入不泄漏 token，dry-run/apply 可区分 |
 | `tests/test_tui_logs.py` | 覆盖日志 tail thread 停止和 unmount 不阻塞 | 日志页退出不会拖住 TUI |
 
 ## 后端与运行时回归
@@ -48,9 +48,13 @@ PYTHONPATH="src" python3 -m pytest \
 ```bash
 PYTHONPATH="src" python3 -m pytest \
   "tests/test_backend_services.py" \
+  "tests/test_api_backend.py" \
   "tests/test_runtime_and_process.py" \
   "tests/test_diagnostics_and_proxy_commands.py" \
+  "tests/test_audit_remediation.py" \
   -q
+node --check "src/cproxy/data/verge/clash-verge-script.js"
+node "tests/clash_verge_script_test.mjs"
 ```
 
 覆盖点：
@@ -58,9 +62,10 @@ PYTHONPATH="src" python3 -m pytest \
 | 测试文件 | Direct Evidence | 验收目标 |
 |---|---|---|
 | `tests/test_backend_services.py` | 覆盖 `QueryService` API 模型和 runtime fallback | API 不可用时仍能只读查看 runtime |
-| `tests/test_api_backend.py` | 覆盖 TLS controller、Unix socket 拒绝、secret-file 和 systemd credential secret 读取 | Controller/secret 安全路径可复测 |
+| `tests/test_api_backend.py` | 覆盖 Keep-Alive 连接池、TLS controller、Unix socket/pipe 拒绝、secret-file 和 systemd credential secret 读取 | Controller/secret 安全路径可复测 |
 | `tests/test_runtime_and_process.py` | 覆盖 render/start/status/restart/stop、stale pidfile 不误杀外部进程 | 运行时生命周期不越权 |
 | `tests/test_diagnostics_and_proxy_commands.py` | 覆盖组延迟、proxy env、连通性、GeoIP 缺失、AI probe retry/backoff | 日常排障命令可复跑 |
+| `tests/test_audit_remediation.py` / `tests/clash_verge_script_test.mjs` | 覆盖 JS 模板注入防护、路径穿越、订阅 SSRF、`:7895` ACL + CA `NameConstraints`、`AI-CLAUDE` 全链路与 Keep-Alive 复用 | 安全、路由与跨平台基线不回归 |
 
 ## 运维示例与安装 dry-run
 

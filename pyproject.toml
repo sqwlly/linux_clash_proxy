@@ -4,15 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cproxy"
-version = "1.1.0"
+version = "1.2.0"
 description = "User-level CLI for managing Mihomo proxy workflows"
 requires-python = ">=3.11"
 dependencies = [
     "PyYAML>=6",
-    "requests>=2",
-    "tqdm>=4",
-    "urllib3>=2.7.0",
-    "idna>=3.15",
     "h2>=4",
     "cryptography>=42",
     "utls>=2026.10.3",
@@ -31,7 +27,7 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.package-data]
 "cproxy.tui" = ["styles.tcss"]
-"cproxy" = ["data/completion/*", "data/verge/*"]
+"cproxy" = ["data/completion/*", "data/verge/*", "data/ruleset/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -46,7 +42,7 @@ src = ["src"]
 line-length = 130
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I"]
+select = ["E", "F", "W", "I", "B", "UP"]
 
 [tool.ruff.lint.per-file-ignores]
 # 测试要在 `import cproxy` 之前把仓库 src/ 插进 sys.path（见 tests/conftest.py），

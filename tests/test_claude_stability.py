@@ -115,9 +115,9 @@ def test_runtime_renders_ai_claude_group_rules_anytls_and_keepalive(tmp_path: Pa
 
 
 def test_clash_verge_script_synced_and_builds_ai_claude_and_anytls(tmp_path: Path):
-    script_repo = ROOT_DIR / "scripts" / "clash-verge-script.js"
     script_pkg = ROOT_DIR / "src" / "cproxy" / "data" / "verge" / "clash-verge-script.js"
-    assert script_repo.read_bytes() == script_pkg.read_bytes()
+    assert script_pkg.is_file()
+    assert not (ROOT_DIR / "scripts" / "clash-verge-script.js").exists()
 
     node_bin = shutil.which("node")
     if not node_bin:
@@ -145,7 +145,7 @@ def test_clash_verge_script_synced_and_builds_ai_claude_and_anytls(tmp_path: Pat
         "const fs = require('fs');\n"
         "const vm = require('vm');\n"
         f"const cfg = JSON.parse(fs.readFileSync({json.dumps(str(in_json))}, 'utf8'));\n"
-        f"const code = fs.readFileSync({json.dumps(str(script_repo))}, 'utf8') + '\\n;globalThis.__main = main;';\n"
+        f"const code = fs.readFileSync({json.dumps(str(script_pkg))}, 'utf8') + '\\n;globalThis.__main = main;';\n"
         "const ctx = { console, globalThis: {} }; ctx.globalThis = ctx;\n"
         "vm.createContext(ctx); vm.runInContext(code, ctx);\n"
         "const out = ctx.__main(cfg);\n"

@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+from datetime import UTC
 from pathlib import Path
 
 import yaml
@@ -59,7 +60,8 @@ def test_render_snapshots_previous_runtime(tmp_path: Path):
     snapshots = list_snapshots(paths, "runtime")
     assert len(snapshots) == 1
     assert snapshots[0].read_text(encoding="utf-8") == first_runtime
-    assert (snapshots[0].stat().st_mode & 0o777) == 0o600
+    if os.name != "nt":
+        assert (snapshots[0].stat().st_mode & 0o777) == 0o600
     assert runtime_file(paths).read_text(encoding="utf-8") != first_runtime
 
 
@@ -195,7 +197,7 @@ def test_compact_snapshots_tolerates_unparseable_snapshot_name(tmp_path: Path):
     的关键字是 `tz`——只要目录里出现一个非常规命名的快照，`snapshot compact` 与
     `snapshots --json` 就会直接 TypeError（真实快照名都合规，所以一直没暴露）。
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from cproxy.config import default_paths
     from cproxy.snapshots import compact_snapshots, snapshots_dir
@@ -205,7 +207,7 @@ def test_compact_snapshots_tolerates_unparseable_snapshot_name(tmp_path: Path):
     s_dir.mkdir(parents=True, exist_ok=True)
     (s_dir / "runtime-backup.yaml").write_text("port: 7890\n")
 
-    report = compact_snapshots(paths, kind="runtime", dry_run=True, now=datetime.now(timezone.utc))
+    report = compact_snapshots(paths, kind="runtime", dry_run=True, now=datetime.now(UTC))
 
     # 能跑完即达标：该文件按 mtime 判为「近期」，保留而非报错
     assert report.total_before == 1
@@ -213,7 +215,7 @@ def test_compact_snapshots_tolerates_unparseable_snapshot_name(tmp_path: Path):
 
 
 def test_compact_snapshots_tiered_ladder(tmp_path: Path):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     from cproxy.config import default_paths
     from cproxy.snapshots import compact_snapshots, list_snapshots, snapshots_dir
@@ -222,7 +224,7 @@ def test_compact_snapshots_tiered_ladder(tmp_path: Path):
     s_dir = snapshots_dir(paths)
     s_dir.mkdir(parents=True, exist_ok=True)
 
-    base_time = datetime(2026, 10, 9, 12, 0, 0, tzinfo=timezone.utc)
+    base_time = datetime(2026, 10, 9, 12, 0, 0, tzinfo=UTC)
 
     # 10 个近期快照（过去 30 分钟内生成）
     for i in range(10):

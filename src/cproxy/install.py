@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import os
-import tempfile
 from pathlib import Path
 
-from .config import AppPaths, read_config
+from .config import AppPaths, atomic_write_bytes, read_config
 
 DEFAULT_CONFIG = """mixed-port: 7890
 external-controller: 127.0.0.1:9090
@@ -20,23 +19,7 @@ DEFAULT_LEGACY_ROOT = Path("/root/clash_proxy")
 
 
 def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        if os.name != "nt":
-            os.fchmod(fd, mode)
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(data)
-        if os.name != "nt":
-            os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except BaseException:
-        if fd >= 0:
-            os.close(fd)
-        tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_bytes(path, data, mode=mode)
 
 
 def init_user_layout(paths: AppPaths) -> Path:

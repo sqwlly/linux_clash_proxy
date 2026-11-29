@@ -19,7 +19,7 @@ from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
 
-from .backend.runtime import AI_GEMINI_GROUP, AI_MANUAL_GROUP
+from .ai_registry import AI_SELECTABLE_FALLBACK_GROUPS
 from .config import AppPaths
 from .names import resolve_group_alias
 from .output import (
@@ -49,15 +49,16 @@ _POSITIONAL_SOURCES: dict[str, tuple[str, ...]] = {
     "switch": ("selector-groups", "nodes"),
     "ban": ("nodes",),
     "unban": ("banned-patterns",),
-    "rule": ("rule-actions",),
+    "rule": ("rule-actions", "rule-target", "rule-policies"),
     "flush": ("flush-targets",),
+    "rollback": ("snapshot-names",),
     "guard": ("profiles",),
     "incident": ("profiles",),
     "ai-use": ("profiles",),
     "shadow-probe": ("profiles",),
     "traffic": ("traffic-actions",),
     "tun": ("tun-actions",),
-    "snapshots": ("snapshots-actions",),
+    "snapshots": ("snapshots-actions", "snapshot-names"),
     "notify": ("notify-actions",),
     "verge": ("verge-actions",),
     "completion": ("shells",),
@@ -216,11 +217,30 @@ def _values_for(paths: AppPaths, source: str, command: str, prior_args: list[str
     if source == "groups":
         return _group_names(paths)
     if source == "flush-targets":
-        targets = ["all"]
+        targets = ["all", "ai", "gemini", "claude"]
         for name in _group_names(paths):
             if name not in targets:
                 targets.append(name)
         return targets
+    if source == "snapshot-names":
+        from .snapshots import list_snapshots
+
+        if command == "snapshots":
+            pos = _extract_positionals(command, prior_args)
+            if not pos or pos[0] != "diff":
+                return []
+        return [item.name for item in list_snapshots(paths)]
+    if source == "rule-target":
+        return []
+    if source == "rule-policies":
+        pos = _extract_positionals(command, prior_args)
+        if not pos or pos[0] != "add":
+            return []
+        policies = ["ai", "gemini", "claude", "direct", "reject", "default"]
+        for name in _group_names(paths):
+            if name not in policies:
+                policies.append(name)
+        return policies
     if source == "selector-groups":
         return _group_names(paths, selectable_only=True)
     if source == "nodes":
@@ -231,13 +251,16 @@ def _values_for(paths: AppPaths, source: str, command: str, prior_args: list[str
 def _group_names(paths: AppPaths, *, selectable_only: bool = False) -> list[str]:
     """代理组名。`selectable_only` 时只给能手动切换的（与 switch 的校验口径一致）。"""
     service = QueryService(paths)
-    groups = service.list_groups(request_timeout=_API_TIMEOUT_SECONDS)
+    try:
+        groups = service.list_groups(request_timeout=_API_TIMEOUT_SECONDS)
+    except Exception:
+        return []
     if selectable_only:
         groups = [
             group
             for group in groups
             if str(group.type).lower() in {"selector", "select"}
-            or (str(group.type).lower() == "fallback" and group.name in {AI_MANUAL_GROUP, AI_GEMINI_GROUP})
+            or (str(group.type).lower() == "fallback" and group.name in AI_SELECTABLE_FALLBACK_GROUPS)
         ]
     names = [group.name for group in groups]
     try:
@@ -337,9 +360,10 @@ def run_completion(shell: str, *, install: bool) -> int:
         print(script, end="")
         return 0
 
+    from .config import atomic_write_text
+
     target = _install_target(shell)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(script, encoding="utf-8")
+    atomic_write_text(target, script, mode=0o644)
     print(f"已安装补全脚本: {target}")
 
     if shell == "bash":

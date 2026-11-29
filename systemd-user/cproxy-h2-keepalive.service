@@ -1,13 +1,17 @@
 [Unit]
-Description=cproxy HTTP/2 PING keepalive proxy for Cloud Code
+Description=cproxy HTTP/2 & WebSocket keepalive proxy for Cloud Code, Codex, and Claude
 After=network-online.target cproxy.service
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/cproxy h2-keepalive
 Restart=always
 RestartSec=2s
+TimeoutStopSec=15s
+UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 

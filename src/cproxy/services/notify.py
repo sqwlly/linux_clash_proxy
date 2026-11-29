@@ -13,7 +13,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,7 +21,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from ..config import AppPaths, read_config
+from ..config import AppPaths, atomic_write_text, read_config
 from ..redaction import redact_text
 
 
@@ -31,23 +30,7 @@ def notify_state_file(paths: AppPaths) -> Path:
 
 
 def _atomic_write_private(path: Path, content: str, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        if os.name != "nt":
-            os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fd = -1
-            fh.write(content)
-        if os.name != "nt":
-            os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except BaseException:
-        if fd >= 0:
-            os.close(fd)
-        tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_text(path, content, mode=mode)
 
 
 def _validate_webhook_url(url: str) -> str:

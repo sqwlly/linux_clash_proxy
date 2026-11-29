@@ -584,7 +584,8 @@ def test_windows_daemon_uses_dedicated_process_name():
     assert '$DaemonExe = Join-Path $PythonDir "cproxy-daemon.exe"' in script
     assert "Copy-Item -Path $PythonwExe -Destination $DaemonExe -Force" in script
     assert "New-ScheduledTaskAction -Execute $DaemonExe" in script
-    assert 'WshShell.Run """$DaemonExe"" -m cproxy.cli verge daemon' in script
+    assert "$Shortcut.TargetPath = $DaemonExe" in script
+    assert '$Shortcut.Arguments = "-m cproxy.cli verge daemon"' in script
     assert "Start-Process -FilePath $DaemonExe" in script
     assert "& $PythonExe -m cproxy.cli verge once --no-rebalance" in script
     assert "Name LIKE 'python%.exe' OR Name = 'cproxy-daemon.exe'" in script
@@ -596,7 +597,8 @@ def test_windows_daemon_uses_dedicated_process_name():
     assert 'throw "Verge 状态核验在 30 秒内未通过"' in script
     assert 'Assert-NativeSuccess "Verge 状态展示"' in script
     assert "sys.version_info[:2]" in script
-    assert "Set-Content -Path $StartupVbs -Value $VbsContent -Encoding Unicode" in script
+    assert "Get-FileHash -Algorithm SHA256" in script
+    assert "$env:CPROXY_VERGE_SECRET = $Secret" in script
 
 
 def test_windows_reused_http2_thinking_with_response_id_and_pythonw_null_stderr(tmp_path, monkeypatch):
@@ -728,7 +730,7 @@ def test_scheduler_telemetry_perceives_ai_watch_and_systemd_timers(tmp_path, mon
 
     assert ai_watch_state_file(paths).exists()
     monkeypatch.setattr(
-        "cproxy.services.verge._probe_user_systemd_timers",
+        "cproxy.services.telemetry._probe_user_systemd_timers",
         lambda _p: (
             ["cproxy-ai-watch.timer", "cproxy-ai-rebalance.timer"],
             ["cproxy-ai-watch.timer", "cproxy-ai-rebalance.timer"],
@@ -760,7 +762,9 @@ def test_windows_agy_exe_old_process_matching_and_python_direct_rule_warning(tmp
 
     script_content = export_verge_script()
     assert r"PROCESS-NAME-REGEX,^agy\\.exe\\.[0-9]+\\.old,AI-MANUAL" in script_content
-    assert (ROOT_DIR / "scripts" / "clash-verge-script.js").read_text(encoding="utf-8") == script_content
+    pkg_script = ROOT_DIR / "src" / "cproxy" / "data" / "verge" / "clash-verge-script.js"
+    assert pkg_script.read_text(encoding="utf-8") == script_content
+    assert not (ROOT_DIR / "scripts" / "clash-verge-script.js").exists()
 
     win_old_path = r"C:\Users\14767\AppData\Local\agy\bin\agy.exe.1793269750355348300.old"
     assert _STALE_AGY_EXE_RE.search(win_old_path) is not None

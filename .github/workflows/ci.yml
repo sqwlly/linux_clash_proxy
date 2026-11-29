@@ -10,29 +10,52 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Install package with TUI extra
-        run: python -m pip install -e ".[tui]" pytest ruff mypy types-PyYAML
+        run: python -m pip install -e ".[tui]" pytest pytest-cov ruff mypy types-PyYAML
 
       - name: Lint
+        if: matrix.python-version == '3.11'
         run: ruff check src/ tests/
 
       - name: Type check
+        if: matrix.python-version == '3.11'
         run: mypy src/
 
-      - name: Verify Clash Verge script copies stay in sync
-        run: diff -u scripts/clash-verge-script.js src/cproxy/data/verge/clash-verge-script.js
+      - name: Clash Verge JS syntax and unit tests
+        if: matrix.python-version == '3.11'
+        run: |
+          node --check src/cproxy/data/verge/clash-verge-script.js
+          node tests/clash_verge_script_test.mjs
+
+      - name: ShellCheck scripts
+        if: matrix.python-version == '3.11'
+        run: shellcheck -S error scripts/*.sh systemd/*.sh
 
       - name: Python tests
-        run: PYTHONPATH="src:." python -m pytest -q
+        run: |
+          if [ "${{ matrix.python-version }}" = "3.11" ]; then
+            PYTHONPATH="src:." python -m pytest -q --cov=cproxy --cov-report=term-missing:skip-covered
+          else
+            PYTHONPATH="src:." python -m pytest -q
+          fi
 
       - name: Shell tests
+        if: matrix.python-version == '3.11'
         run: |
           set -euo pipefail
           for test_script in tests/*.sh; do
@@ -44,12 +67,64 @@ jobs:
           done
 
       - name: Enterprise TUI audit
+        if: matrix.python-version == '3.11'
         run: bash "scripts/audit-enterprise-tui.sh"
 
       - name: GA artifact smoke
+        if: matrix.python-version == '3.11'
         run: |
           bash "scripts/build-ga-artifacts.sh" "/tmp/cproxy-ga"
           bash "scripts/verify-ga-artifacts.sh" "/tmp/cproxy-ga"
+
+  cli-only-smoke:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install core package without TUI extra
+        run: python -m pip install -e "." pytest
+
+      - name: Verify CLI and non-TUI tests work without textual
+        run: |
+          cproxy --help > /dev/null
+          PYTHONPATH="src:." python -m pytest -q tests/test_audit_remediation.py tests/test_cli_help.py tests/test_tui_launcher.py
+
+  windows-test:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install package with TUI extra
+        run: python -m pip install -e ".[tui]" pytest ruff mypy types-PyYAML
+
+      - name: Lint and type check on Windows
+        run: |
+          ruff check src/ tests/
+          mypy src/
+
+      - name: Clash Verge JS tests on Windows
+        run: |
+          node --check src/cproxy/data/verge/clash-verge-script.js
+          node tests/clash_verge_script_test.mjs
+
+      - name: Python tests on Windows
+        run: python -m pytest -q
 
   supply-chain:
     runs-on: ubuntu-latest

@@ -67,7 +67,10 @@ from .query import QueryService
 
 
 def _atomic_write_json(path: Path, payload: object) -> None:
-    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False), mode=0o600)
+    from ..config import advisory_file_lock
+
+    with advisory_file_lock(path.with_name(f"{path.name}.lock")):
+        _atomic_write_text(path, json.dumps(payload, ensure_ascii=False), mode=0o600)
 
 REBALANCE_PROFILE = "codex"
 REBALANCE_GEMINI_PROFILE = "gemini"

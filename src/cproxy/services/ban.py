@@ -9,9 +9,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -84,24 +81,11 @@ def load_active_bans(paths: AppPaths, *, now: float | None = None) -> list[BanEn
 
 
 def _save_bans(path: Path, entries: list[BanEntry]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    from ..config import atomic_write_bytes
+
     payload = [entry.to_dict() for entry in entries]
     data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            if sys.platform != "win32":
-                os.fchmod(fh.fileno(), 0o600)
-            fh.write(data)
-            fh.flush()
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_bytes(path, data, mode=0o600)
 
 
 def matches_ban_pattern(node_name: str, pattern: str) -> bool:

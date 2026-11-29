@@ -1,10 +1,10 @@
 # 项目状态
 
-更新日期：2026-10-17
+更新日期：2026-11-29
 
 ## 当前阶段
 
-**阶段 3（已完成 · 仓库侧）：4 周观察期（2026-09-11 ~ 2026-10-09）已到期、期内无 P0/P1 事故，legacy 入口与单元已从仓库删除**
+**v1.2.0 全面质量收口已完成**：`proxy.sh` legacy 工作流已于 2026-10-17 完成阶段 3 退役并彻底移除；2026-11-29 完成全仓库安全、路由、并发、Windows 跨平台、架构解耦、打包卫生与 CI/文档同步加固。
 
 - `clash-proxy.service`（系统级，proxy.sh 编排）此前已 `disable --now`；**2026-10-17 随阶段 3 删除单元文件**（系统侧回滚入口见文末「已知遗留项」）
 - 2026-09-15 补齐阶段 2 的一处遗漏：`clash-proxy-refresh.path` 此前仍是 `active (waiting)`——它 9-10 启动，而阶段 2 只 `disable --now` 了 `clash-proxy.service`，没停这个独立 unit，导致它持续监听 `/root/clash_proxy/config.yaml`，一旦该文件变化就会拉起 legacy 刷新流程去操作已由 cproxy 接管的运行时。已 `stop`（未 disable、未删文件，回滚 = `systemctl start`）。**至此 legacy 侧全部 unit 为 `inactive` + `disabled`，系统内无任何 legacy 组件在运行**
@@ -15,6 +15,8 @@
 - 退役条件与分阶段步骤见 [proxy.sh 退役计划](docs/plans/2026-07-18-proxy-sh-retirement.md)
 
 ## 最近里程碑
+
+- 2026-11-29 **v1.2.0 全面审计与收口**：修复 P0 安全与路由缺陷（Verge JS 模板单次行锚定替换防注入、`profiles.yaml` 路径穿越拦截、`SUBSCRIPTION_STRIP_KEYS` 扩充与重定向 SSRF 防护、`:7895` `CONNECT` 白名单 + CA `NameConstraints`、修正 `AI-CLAUDE`/下载直连/局域网 CIDR 与 `PROCESS-NAME` 规则顺序、`clash-verge-script.js` 补回 `GEOIP,CN,DIRECT,no-resolve` 与 `proxy-providers` 早返回保护）；新增 `ai_registry.py` 补齐 `AI-CLAUDE` 全命令链路；加固 `h2_keepalive.py` 与跨进程文件锁/SQLite 事务；实现 Windows 原生交互选择器、`ctypes` 进程指标与全绿 Windows pytest；实现 `APIBackend` Keep-Alive 连接池并拆分 `ai_prefer.py`/`telemetry.py`/`cli_commands.py`/`h2_certs.py`/`ai_watch_proc.py`；清理 4 个冗余依赖与死代码，将 `ChinaMax.yml` 打包进 wheel；CI 升级为 Python 3.11–3.13 + Windows 矩阵 + Node.js 单测 + Ruff `E/F/W/I/B/UP` + systemd/GA 验签加固
 
 - 2026-11-22 安全与运维加固：修复 bash/zsh 补全脚本 `<Tab>` 候选命令注入风险（改用 `mapfile -t` 与 `printf '%q'` 转义）；扩展 `redaction.py` 敏感键、认证头、URL 用户信息与路径 Token 脱敏；修复 `security-check` 对 `external-controller`/`external-controller-tls` 独立环回校验、空主机/`*`、`secret-file` 权限、路径遍历与 `allow-lan` 校验；所有含凭据落盘与支持包统一使用 `0o600` 原子写入；`notify`/`bundle` 禁用 302 重定向并强制 HTTP(S) URL 与自定义规则白名单校验；GA 构建脚本仅打包 git 已追踪文件并做 SHA256 双重强校验；补齐 Windows/Linux 脚本、systemd oneshot 沙箱隔离与 CI 守卫
 

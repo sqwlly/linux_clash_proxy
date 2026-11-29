@@ -3,8 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
-import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from textual import work
@@ -367,7 +366,7 @@ class SystemProxyScreen(Widget):
             return None
         backup_dir = self.paths.state_dir / "shell-backups"
         backup_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
         backup = backup_dir / f"{shell_rc.name.lstrip('.')}-{stamp}.bak"
         shutil.copy2(shell_rc.resolve(), backup)
         os.chmod(backup, 0o600)
@@ -375,21 +374,15 @@ class SystemProxyScreen(Widget):
 
     @staticmethod
     def _atomic_write(path: Path, content: str) -> None:
+        from ...config import atomic_write_text
+
         target = path.resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        existing_mode: int | None = None
+        mode = 0o644
         try:
-            existing_mode = stat.S_IMODE(target.stat().st_mode)
+            mode = stat.S_IMODE(target.stat().st_mode)
         except FileNotFoundError:
-            existing_mode = None
-        temp_path = target.with_name(f".{target.name}.cproxy-tmp-{os.getpid()}-{threading.get_ident()}")
-        try:
-            temp_path.write_text(content, encoding="utf-8")
-            if existing_mode is not None:
-                os.chmod(temp_path, existing_mode)
-            os.replace(temp_path, target)
-        finally:
-            temp_path.unlink(missing_ok=True)
+            pass
+        atomic_write_text(target, content, mode=mode)
 
     def action_toggle_proxy(self) -> None:
         switches = [

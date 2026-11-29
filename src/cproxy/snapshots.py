@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .config import AppPaths, atomic_write_bytes, config_file, runtime_file
@@ -44,8 +44,8 @@ def parse_snapshot_time(snapshot: Path | str) -> datetime | None:
     raw = parts[1]
     try:
         if "." in raw:
-            return datetime.strptime(raw, "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=timezone.utc)
-        return datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            return datetime.strptime(raw, "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=UTC)
+        return datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
     except ValueError:
         return None
 
@@ -93,7 +93,7 @@ def snapshot_file(
             except OSError:
                 pass
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
     # 强制 .yaml 后缀，与 _prune/list_snapshots 的 glob 保持一致
     target = target_dir / f"{kind}-{stamp}.yaml"
     # 快照可能含明文 secret，原子写入并强制 0600 权限
@@ -114,7 +114,7 @@ def _evaluate_tier_retention(
     if not items:
         return [], []
 
-    current_time = now or datetime.now(timezone.utc)
+    current_time = now or datetime.now(UTC)
     kept: list[Path] = []
     pruned: list[Path] = []
 
@@ -147,7 +147,7 @@ def _evaluate_tier_retention(
         item_time = parse_snapshot_time(item)
         if item_time is None:
             try:
-                item_time = datetime.fromtimestamp(item.stat().st_mtime, tz=timezone.utc)
+                item_time = datetime.fromtimestamp(item.stat().st_mtime, tz=UTC)
             except OSError:
                 item_time = current_time
 
@@ -287,7 +287,7 @@ def format_relative_time(dt: datetime | None, now: datetime | None = None) -> st
     """人性化格式化时间差（例如：刚刚、15分钟前、昨天 20:05、3天前）。"""
     if dt is None:
         return "未知时间"
-    current = now or datetime.now(timezone.utc)
+    current = now or datetime.now(UTC)
     if dt > current:
         return "刚刚"
     diff = current - dt
@@ -313,7 +313,7 @@ def snapshot_tier_label(entry: Path, idx: int = 0, now: datetime | None = None) 
     dt = parse_snapshot_time(entry)
     if dt is None:
         return "未分级"
-    current = now or datetime.now(timezone.utc)
+    current = now or datetime.now(UTC)
     age = current - dt
     if idx < SNAPSHOT_KEEP:
         return "近期全量"

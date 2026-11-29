@@ -5,6 +5,10 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="Linux bash install.sh tests")
+
 ROOT_DIR = Path(__file__).resolve().parents[1]
 SRC_DIR = ROOT_DIR / "src"
 
@@ -304,9 +308,12 @@ def test_pyproject_declares_runtime_dependencies():
     data = tomllib.loads((ROOT_DIR / "pyproject.toml").read_text(encoding="utf-8"))
     dependencies = data["project"].get("dependencies", [])
     assert "PyYAML>=6" in dependencies
-    assert "tqdm>=4" in dependencies
-    assert "urllib3>=2.7.0" in dependencies
-    assert "idna>=3.15" in dependencies
+    assert "h2>=4" in dependencies
+    assert "cryptography>=42" in dependencies
+    assert "utls>=2026.10.3" in dependencies
+    for unused in ("requests>=2", "tqdm>=4", "urllib3>=2.7.0", "idna>=3.15"):
+        assert unused not in dependencies
+    assert "data/ruleset/*" in data["tool"]["setuptools"]["package-data"]["cproxy"]
     assert data["project"]["optional-dependencies"]["tui"] == ["textual>=5.0"]
     assert data["project"]["scripts"]["cproxy-tui"] == "cproxy.tui_launcher:main"
 
@@ -366,10 +373,12 @@ def test_install_script_writes_valid_logrotate_configs(tmp_path: Path):
     assert cproxy_check.returncode == 0, cproxy_check.stderr
 
 
-def test_pyproject_declares_subscription_downloader_dependencies():
+def test_pyproject_declares_keepalive_runtime_dependencies():
     data = tomllib.loads((ROOT_DIR / "pyproject.toml").read_text(encoding="utf-8"))
     dependencies = data["project"].get("dependencies", [])
-    assert "requests>=2" in dependencies
+    assert "h2>=4" in dependencies
+    assert "cryptography>=42" in dependencies
+    assert "utls>=2026.10.3" in dependencies
 
 
 def test_pyproject_packages_tui_stylesheet():

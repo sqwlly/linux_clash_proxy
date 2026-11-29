@@ -1,10 +1,19 @@
 # cproxy Code Review 记录
 
-更新日期：2026-11-22
+更新日期：2026-11-29
 
 ## 结论
 
-当前仓库已完全收敛到 Python 3.11 `cproxy` CLI / Textual TUI（legacy `proxy.sh` 工作流已于 2026-10-17 退役并移除），安全与运维基线完成全面审计加固：
+当前仓库已完全收敛到 Python 3.11+ `cproxy` CLI / Textual TUI（legacy `proxy.sh` 工作流已于 2026-10-17 退役并移除），并在 2026-11-29 完成第二轮全栈深度审计与全部整改（发布准备 `v1.2.0`）：
+
+### 2026-11-29 全栈审计整改
+
+- **安全与路由 P0 修复**：`verge.py` 改用单次行锚定正则替换与 U+2028/U+2029 转义根除 JS 模板多轮注入，并封堵 `profiles.yaml` 路径穿越；`refresh.py` 扩充 `SUBSCRIPTION_STRIP_KEYS` 并拦截订阅重定向 SSRF；`bundle.py` 导入禁止本地/私网 webhook；`h2_keepalive.py` 对非白名单主机/非 443 端口返回 `403 Forbidden`，并为本地 Root CA 施加 critical `NameConstraints`；修正 `AI-CLAUDE`/下载直连/局域网 CIDR 与 `PROCESS-NAME` 规则顺序，修复 `clash-verge-script.js` 丢失 `GEOIP,CN,DIRECT,no-resolve`、`isAiConflictRule` 未剥离 `,no-resolve` 及 `proxy-providers` 误变异问题。
+- **`AI-CLAUDE` 全链路一致性**：新增 `src/cproxy/ai_registry.py` 单一注册表，修复 `ai-use claude`/`shadow-probe claude` 默认分组及 `flush`/`completion`/`traffic`/`bundle`/`prompt`/`refresh`/`output` 中的全部遗漏。
+- **高并发与 `h2_keepalive` 稳定性**：跨平台内核级建议锁 `config.advisory_file_lock`（`flock`/`msvcrt.locking`）替代不安全锁与无锁写入；`traffic.py` 采用 `BEGIN IMMEDIATE` 事务与 `MAX()` 去重；`h2_keepalive.py` 补齐空闲超时、并发上限、ALPN 失配 `GOAWAY`、H1→H2 流控无死锁 drain 与 CRLF 响应头清洗；`prefer-sync` 改为先登记后切流并持锁增量合并；`verge daemon` 补齐单实例锁与异常自愈。
+- **架构解耦、连接池与 Windows 跨平台**：`APIBackend` 实现线程安全 HTTP/1.1 Keep-Alive 连接池、控制器配置缓存与 `external-controller-pipe` fail-closed；拆分 `ai_prefer.py`/`telemetry.py`/`cli_commands.py`/`h2_certs.py`/`ai_watch_proc.py`，消除核心模块对 `verge.py` 的反向依赖并大幅降低 `cli.py:run()` 复杂度；实现 Windows `msvcrt` 交互选择器、`ctypes` 进程指标与全绿 Windows pytest；移除 4 个冗余依赖与死代码，将 `ChinaMax.yml` 迁入 wheel 包数据，消除 `clash-verge-script.js` 双份副本；CI 升级为 Python 3.11–3.13 + Windows 矩阵 + Node.js 单测 + Ruff `E/F/W/I/B/UP` + systemd/GA tar 遍历验签加固。
+
+### 2026-11-22 安全与运维加固基线
 
 - **Shell 补全防命令注入（P0）**：`cproxy.bash` 改用 `mapfile -t` 零展开读取候选并以 `printf '%q'` 转义含空白/元字符候选，彻底消除 `compgen -W` 二次求值 RCE；`_cproxy` 补齐 `"${words[@]}"` 与 `"${candidates[@]}"` 引号。
 - **凭据脱敏与私密落盘（P0）**：扩展 `redaction.py` 覆盖 `uuid`/`private-key`/`psk`/`auth`/`api-key`/`cookie`/`webhook`/`short-id`、带前缀赋值与引号值、`Authorization: Bearer|Basic|Token`、URL userinfo 及 Telegram/Webhook/订阅路径 Token；`support.py`、`notify.py`、`bundle.py`、`install.py`、`audit.py` 统一采用 `0o600` 原子写（或 `O_CREAT` `0o600`），`support.py` 改用 `deque` 流式读尾并容错损坏 YAML。

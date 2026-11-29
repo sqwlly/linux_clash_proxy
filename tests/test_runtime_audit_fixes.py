@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -769,16 +769,16 @@ def test_verge_hot_reload_resolves_custom_global_script_and_dedupes_proxies(tmp_
 
 
 def test_clash_verge_script_js_regions_multipliers_empty_guards_and_stale_rules(tmp_path: Path):
-    script_repo = ROOT_DIR / "scripts" / "clash-verge-script.js"
     script_pkg = ROOT_DIR / "src" / "cproxy" / "data" / "verge" / "clash-verge-script.js"
-    assert script_repo.read_bytes() == script_pkg.read_bytes()
+    assert script_pkg.is_file()
+    assert not (ROOT_DIR / "scripts" / "clash-verge-script.js").exists()
 
     if not shutil.which("node"):
         pytest.skip("node not installed")
 
     harness = tmp_path / "verify_js.js"
     harness.write_text(
-        script_repo.read_text(encoding="utf-8")
+        script_pkg.read_text(encoding="utf-8")
         + "\n"
         + """
 const assert = require('assert');
@@ -890,7 +890,7 @@ def test_snapshots_iso_year_week_boundary(tmp_path: Path):
     # 而 2024-01-01（ISO 2024-W01）与 2024-12-30（ISO 2025-W01）不能误碰撞。
     s_dir = tmp_path / "snaps"
     s_dir.mkdir()
-    now = datetime(2025, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2025, 1, 15, 12, 0, 0, tzinfo=UTC)
     files: list[Path] = []
     # 先放 10 个近期保护层快照
     for i in range(10):
@@ -918,16 +918,18 @@ def test_geodata_rejects_zero_byte_mmdb(tmp_path: Path):
 
 
 def test_runtime_metrics_guards_clk_tck_and_missing_paren(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(metrics_mod.os, "sysconf", lambda _name: 0)
+    monkeypatch.setattr(metrics_mod.os, "name", "posix")
+    monkeypatch.setattr(metrics_mod.os, "sysconf", lambda _name: 0, raising=False)
     assert metrics_mod._clk_tck() == metrics_mod._DEFAULT_CLK_TCK
 
     monkeypatch.setattr(metrics_mod, "_clk_tck", lambda: 0)
     orig_read_text = Path.read_text
 
     def _fake_read_text(self, *args, **kwargs):
-        if str(self).endswith("/stat"):
+        posix = self.as_posix()
+        if posix.endswith("/stat"):
             return "123 malformed no paren 0 0 0"
-        if str(self) == "/proc/uptime":
+        if posix == "/proc/uptime":
             return "1000.0 500.0\n"
         return orig_read_text(self, *args, **kwargs)
 

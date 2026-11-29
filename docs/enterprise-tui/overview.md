@@ -13,9 +13,9 @@
 | 层 | 当前拥有者 | Direct Evidence | 说明 |
 |---|---|---|---|
 | TUI shell | `src/cproxy/tui/app.py` | `CProxyApp` 使用 `TabbedContent` 组合 9 个页签：概览 / 节点 / 提供方 / 连接 / AI 路由 / 订阅 / 配置 / 代理环境 / 日志 | Textual 应用壳和跨页快捷键在这里 |
-| 页面组件 | `src/cproxy/tui/screens/*.py` | `DashboardScreen`、`ProxiesScreen`、`SubscriptionsScreen`、`ConfigEditorScreen`、`LogsScreen`、`SystemProxyScreen` | 每个页面只处理本页面交互和状态展示 |
-| 服务层 | `src/cproxy/services/*.py` | `QueryService` 优先读取 API，API 不可用时回退 runtime；`DiagnosticsService` 封装连通性和 AI 探测 | TUI 与后端 IO 的窄接口 |
-| Controller client | `src/cproxy/backend/api.py` | `APIBackend` 读取 `external-controller`，对有 `secret` 的请求加 `Authorization: Bearer ...`，覆盖 `/proxies`、`/configs`、`/connections`、`/providers/*` | 当前是同步 REST 客户端 |
+| 页面组件 | `src/cproxy/tui/screens/*.py` | `DashboardScreen`、`ProxiesScreen`、`ProvidersScreen`、`ConnectionsScreen`、`AiRoutesScreen`、`SubscriptionsScreen`、`ConfigEditorScreen`、`SystemProxyScreen`、`LogsScreen` | 每个页面只处理本页面交互和状态展示 |
+| 服务层 | `src/cproxy/services/*.py` | `QueryService` 优先读取 API，API 不可用时回退 runtime；`DiagnosticsService` 封装连通性和 AI 探测；`ai_prefer` / `telemetry` / `h2_certs` / `ai_watch_proc` 各自独立 | TUI 与后端 IO 的窄接口 |
+| Controller client | `src/cproxy/backend/api.py` | `APIBackend` 读取 `external-controller`（拒绝 `unix`/`pipe`），通过线程安全 Keep-Alive 连接池复用 TCP，对有 `secret` 的请求加 `Authorization: Bearer ...`，覆盖 `/proxies`、`/configs`、`/connections`、`/providers/*` | 带 Keep-Alive 连接池的同步 REST 客户端 |
 | Runtime config | `src/cproxy/backend/runtime.py` | `RuntimeBackend.render_runtime()` 读取用户 YAML，注入 AI 路由组和规则后写入 runtime YAML | 配置渲染与业务规则在后端层 |
 | Process owner | `src/cproxy/backend/process.py` | `ProcessBackend` 写 `cproxy-process.json`，停止前校验 PID、program 和 runtime | 防止 stale pidfile 误杀非 cproxy 进程 |
 | XDG paths | `src/cproxy/config.py` | `default_paths()` 使用 `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_STATE_HOME` | 支持用户级配置、数据和状态隔离 |
@@ -30,7 +30,7 @@
 | 策略组 | `ProxiesScreen` 支持组列表、节点列表、切换、延迟测试、restart 和 API 不可用时 runtime 只读视图 | 覆盖核心切换流程 |
 | Provider | `ProvidersScreen` 通过 `QueryService.list_proxy_providers()` 展示 `/providers/proxies`，支持选中 provider 后手动更新 | 覆盖报告要求的 Provider 手动更新 |
 | 连接追踪 | `ConnectionsScreen` 通过 `QueryService.list_connections()` 展示 `/connections`，支持关闭选中连接，关闭全部连接需二次确认 | 覆盖报告要求的连接查看与断开 |
-| 订阅 | `SubscriptionsScreen` 支持 Preview、Apply、Validate；订阅 URL 输出前经 `redact_subscription_url()` 脱敏；Apply 时使用临时 refresh script | 有订阅导入的 dry-run/apply 分离 |
+| 订阅 | `SubscriptionsScreen` 原生调用 `RefreshService` 支持 Preview、Apply、Validate 及附加订阅挂载；订阅 URL 输出前经 `redact_subscription_url()` 脱敏 | 有订阅导入的 dry-run/apply 分离，不依赖已退役 legacy 脚本 |
 | 配置 | `ConfigEditorScreen` 支持保存、渲染 runtime、渲染后重启、重载编辑器内容 | 可在 TUI 内完成配置编辑、渲染和受控重启 |
 | 日志 | `LogsScreen` tail 本地 `cproxy.log`，展示最近 500 行，追加时保留最近 1000 行，支持 pause/follow | 有本地日志观察面 |
 | 代理环境 | `SystemProxyScreen` 支持当前会话代理环境变量和 `.bashrc`/`.zshrc` 标记块写入 | 有用户级环境接入能力 |

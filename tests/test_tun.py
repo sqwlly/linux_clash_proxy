@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -46,7 +47,8 @@ def test_enable_renders_snapshots_and_disable_preserves_custom_settings(configur
     assert config["dns"]["enable"] is True
     assert yaml.safe_load(runtime_file(paths).read_text())["tun"] == config["tun"]
     assert list_snapshots(paths, "config")[0].read_bytes() == original
-    assert config_file(paths).stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert config_file(paths).stat().st_mode & 0o777 == 0o600
     assert report.kernel_enabled is None
     assert report.configured_enabled is True
 
@@ -140,6 +142,8 @@ def test_apply_requires_api_before_saving(configured, monkeypatch):
 def test_apply_reloads_and_checks_live_tun(configured, monkeypatch, enabled):
     calls = []
     live = {"tun": {"enable": not enabled, "device": "lo"}}
+    monkeypatch.setattr(tun.sys, "platform", "linux")
+    monkeypatch.setattr(tun.socket, "if_nameindex", lambda: [(1, "lo")])
     monkeypatch.setattr(tun.ProcessBackend, "status", lambda self: SimpleNamespace(running=True, pid=123))
     monkeypatch.setattr(tun.APIBackend, "get_config", lambda self: live)
     # lo 保证测试无需创建 TUN 网卡；API 的开关变化才是验证对象。
@@ -187,6 +191,8 @@ def test_missing_or_invalid_api_status_stays_unknown(configured, monkeypatch, pa
 
 
 def test_api_enabled_without_interface_warns(configured, monkeypatch):
+    monkeypatch.setattr(tun.sys, "platform", "linux")
+    monkeypatch.setattr(tun.socket, "if_nameindex", lambda: [(1, "lo")])
     monkeypatch.setattr(tun.ProcessBackend, "status", lambda self: SimpleNamespace(running=True, pid=123))
     monkeypatch.setattr(tun.APIBackend, "get_config", lambda self: {"tun": {"enable": True, "device": "cproxy-missing"}})
     report = tun.TunService(configured).status()
@@ -195,6 +201,7 @@ def test_api_enabled_without_interface_warns(configured, monkeypatch):
 
 
 def test_interface_lookup_uses_current_namespace_and_preserves_unknown(configured, monkeypatch):
+    monkeypatch.setattr(tun.sys, "platform", "linux")
     monkeypatch.setattr(tun.ProcessBackend, "status", lambda self: SimpleNamespace(running=True, pid=123))
     monkeypatch.setattr(tun.APIBackend, "get_config", lambda self: {"tun": {"enable": True, "device": "cproxy-tun"}})
     monkeypatch.setattr(tun.socket, "if_nameindex", lambda: [(1, "lo"), (2, "cproxy-tun")])

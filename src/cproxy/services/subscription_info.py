@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -229,8 +228,7 @@ def _opt_int(value: object) -> int | None:
 
 
 def _write_state(path: Path, data: dict) -> None:
-    """原子落盘（临时文件 + rename），避免半截 JSON 留在 state 目录。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    """原子落盘（0o600 临时文件 + Windows 重试 rename），避免半截 JSON 留在 state 目录。"""
+    from ..config import atomic_write_text
+
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2), mode=0o600)

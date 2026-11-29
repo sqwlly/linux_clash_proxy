@@ -15,7 +15,9 @@ test -f "${OUT_DIR}/provenance.json"
 python3 - "$OUT_DIR/provenance.json" "$OUT_DIR/SHA256SUMS" <<'PY'
 import hashlib
 import json
+import posixpath
 import sys
+import tarfile
 from pathlib import Path
 
 prov_path = Path(sys.argv[1])
@@ -56,6 +58,19 @@ if name not in sums_entries:
     raise SystemExit(f"archive {name!r} missing from SHA256SUMS")
 if sums_entries[name] != actual_sha:
     raise SystemExit(f"SHA256SUMS mismatch for {name}: expected {sums_entries[name]}, got {actual_sha}")
+
+with tarfile.open(archive, "r:gz") as tf:
+    for member in tf.getmembers():
+        mname = member.name.replace("\\", "/")
+        if mname.startswith("/") or mname.startswith("../") or "/../" in f"/{mname}/":
+            raise SystemExit(f"unsafe archive member path: {member.name!r}")
+        if member.issym() or member.islnk():
+            link = (member.linkname or "").replace("\\", "/")
+            if link.startswith("/"):
+                raise SystemExit(f"unsafe absolute link target in archive: {member.name!r} -> {link!r}")
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(mname), link))
+            if resolved == ".." or resolved.startswith("../"):
+                raise SystemExit(f"escaping link target in archive: {member.name!r} -> {link!r}")
 
 print("GA artifact verification passed")
 PY

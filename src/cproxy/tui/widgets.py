@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from inspect import isawaitable
-from typing import Any, Callable
+from typing import Any
 
 from textual import events
 from textual.binding import Binding

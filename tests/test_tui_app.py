@@ -1,5 +1,9 @@
 import asyncio
 
+import pytest
+
+pytest.importorskip("textual")
+
 from textual.widgets import Button, Checkbox, DataTable, Input, Switch, TextArea
 
 from cproxy.config import AppPaths

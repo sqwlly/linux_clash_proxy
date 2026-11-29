@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/local/bin/cproxy refresh
 TimeoutStartSec=120s
+UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 # refresh 自带 bootstrap：代理未运行时先用现有 runtime 拉起再拉订阅，

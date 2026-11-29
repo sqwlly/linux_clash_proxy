@@ -30,14 +30,119 @@ class RuntimeMetrics:
 
 def _clk_tck() -> int:
     try:
-        value = int(os.sysconf("SC_CLK_TCK"))
+        sysconf_fn = getattr(os, "sysconf", None)
+        if not callable(sysconf_fn):
+            return _DEFAULT_CLK_TCK
+        value = int(sysconf_fn("SC_CLK_TCK"))
         return value if value > 0 else _DEFAULT_CLK_TCK
     except (ValueError, OSError, AttributeError):
         return _DEFAULT_CLK_TCK
 
 
+def _read_windows_uptime_seconds(pid: int) -> int | None:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+            ctypes.POINTER(_FILETIME),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.GetSystemTimeAsFileTime.argtypes = [ctypes.POINTER(_FILETIME)]
+        kernel32.GetSystemTimeAsFileTime.restype = None
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            creation = _FILETIME()
+            exit_t = _FILETIME()
+            kernel_t = _FILETIME()
+            user_t = _FILETIME()
+            if not kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_t),
+                ctypes.byref(kernel_t),
+                ctypes.byref(user_t),
+            ):
+                return None
+            now_t = _FILETIME()
+            kernel32.GetSystemTimeAsFileTime(ctypes.byref(now_t))
+            creation_100ns = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+            now_100ns = (now_t.dwHighDateTime << 32) | now_t.dwLowDateTime
+            return max(0, int((now_100ns - creation_100ns) / 10_000_000))
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def _read_windows_memory_bytes(pid: int) -> int | None:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.K32GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_PROCESS_MEMORY_COUNTERS),
+            wintypes.DWORD,
+        ]
+        kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) | PROCESS_VM_READ (0x0010)
+        handle = kernel32.OpenProcess(0x1010, False, pid)
+        if not handle:
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            counters = _PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+            if not kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                return None
+            return int(counters.WorkingSetSize)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
 def _read_uptime_seconds(pid: int) -> int | None:
-    """进程已运行秒数 = 系统 uptime - 进程启动时刻。"""
+    """进程已运行秒数 = 系统 uptime - 进程启动时刻（Linux `/proc`，Windows `GetProcessTimes`）。"""
+    if os.name == "nt":
+        return _read_windows_uptime_seconds(pid)
     try:
         # errors="replace"：/proc 文本理论上可能含非 UTF-8 字节（comm 字段），
         # 严格解码会抛 UnicodeDecodeError —— 它是 ValueError 子类，不被下面的
@@ -69,6 +174,8 @@ def _read_uptime_seconds(pid: int) -> int | None:
 
 
 def _read_memory_bytes(pid: int) -> int | None:
+    if os.name == "nt":
+        return _read_windows_memory_bytes(pid)
     try:
         status_text = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
     except OSError:

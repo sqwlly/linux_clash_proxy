@@ -51,7 +51,7 @@ install_with_pip() {
 }
 
 install_runtime_dependencies() {
-    local specs=("PyYAML>=6" "requests>=2" "tqdm>=4" "urllib3>=2.7.0" "idna>=3.15" "h2>=4" "cryptography>=42")
+    local specs=("PyYAML>=6" "h2>=4" "cryptography>=42" "utls>=2026.10.3")
     if [ "${CPROXY_INSTALL_TUI:-1}" != "0" ]; then
         specs+=("textual>=5.0")
     fi
@@ -126,7 +126,7 @@ ensure_geodata() {
     fi
 
     if [ "${CPROXY_GEODATA_DOWNLOAD:-1}" != "0" ]; then
-        TMP_MMDB="${mmdb_path}.tmp.$$"
+        TMP_MMDB="$(mktemp "${mmdb_path}.tmp.XXXXXX")"
         local downloaded=0
         if command -v curl >/dev/null 2>&1; then
             curl -fsSL --max-time 120 -o "$TMP_MMDB" "$mmdb_url" && downloaded=1
@@ -155,7 +155,10 @@ ensure_ruleset() {
     local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
     local ruleset_dir="${data_home}/cproxy/ruleset"
     local dst="${ruleset_dir}/ChinaMax.yml"
-    local src="${ROOT_DIR}/ruleset/ChinaMax.yml"
+    local src="${ROOT_DIR}/src/cproxy/data/ruleset/ChinaMax.yml"
+    if [ ! -f "$src" ]; then
+        src="${ROOT_DIR}/ruleset/ChinaMax.yml"
+    fi
 
     if [ -f "$dst" ]; then
         echo "规则集数据: ${dst}"
@@ -172,12 +175,19 @@ add_logrotate_cron() {
     local config_path="$1"
     local pattern="$2"
     local state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
-    local cron_job
+    if [[ "$config_path" == *$'\n'* || "$state_home" == *$'\n'* ]]; then
+        echo "警告: 日志轮转路径含换行符，跳过 crontab 写入" >&2
+        return 0
+    fi
+    local q_config q_status cron_job
+    q_config="'${config_path//\'/\'\\\'\'}'"
     if [ "$(id -u)" = "0" ]; then
-        cron_job="0 */6 * * * /usr/sbin/logrotate '${config_path}' >/dev/null 2>&1"
+        cron_job="0 */6 * * * /usr/sbin/logrotate ${q_config} >/dev/null 2>&1"
     else
         mkdir -p "${state_home}/cproxy"
-        cron_job="0 */6 * * * /usr/sbin/logrotate -s '${state_home}/cproxy/logrotate.status' '${config_path}' >/dev/null 2>&1"
+        local status_path="${state_home}/cproxy/logrotate.status"
+        q_status="'${status_path//\'/\'\\\'\'}'"
+        cron_job="0 */6 * * * /usr/sbin/logrotate -s ${q_status} ${q_config} >/dev/null 2>&1"
     fi
 
     if ! command -v crontab >/dev/null 2>&1; then

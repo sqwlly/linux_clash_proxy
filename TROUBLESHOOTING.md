@@ -270,11 +270,12 @@ cproxy doctor
 
 重点检查：
 
-- `AI-MANUAL`
+- `AI-MANUAL`、`AI-GEMINI`、`AI-CLAUDE`
 - `AI-AUTO`
 - `AI-US`
 - `AI-SG`
 - `DOMAIN-SUFFIX,openai.com,AI-MANUAL`
+- `DOMAIN-SUFFIX,anthropic.com,AI-CLAUDE`
 - `GEOIP,CN,DIRECT,no-resolve`
 
 ## 10. 用户级 systemd 没启动
@@ -298,3 +299,27 @@ journalctl --user -u cproxy.service -n 100 --no-pager
 - `cproxy.service` 应为 `active`
 - `cproxy-refresh.timer` 应为 `active (waiting)`
 - 如果命令找不到，非 root 用户请确认 `~/.local/bin` 已在 PATH 中，root 系统级安装请确认 `/usr/local/bin/cproxy` 存在
+
+## 11. Windows / Clash Verge 旁路模式异常
+
+先运行一站式自检：
+
+```powershell
+cproxy verge
+```
+
+常见原因与处理：
+
+- **提示「未挂载 AI 策略组」**：在 Clash Verge 中点击一次「订阅 → 刷新」，或重新执行 `cproxy verge install` 注入全局扩展脚本并触发热重载。
+- **提示「守护心跳陈旧」**：检查计划任务 `cproxy-verge-daemon` 或用户启动目录 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\cproxy-verge-daemon.lnk`，必要时重跑 `.\scripts\windows\install-verge-task.ps1`。
+- **传递密钥避免暴露命令行**：可提前设置 `$env:CPROXY_VERGE_SECRET` 再执行 `cproxy verge install`。
+
+## 12. `:7895` 保活网关与 AI 长连接断流 / Claude 403 排查
+
+- **检查本地保活网关与 CA 信任状态**：
+  - Linux：`systemctl --user status cproxy-h2-keepalive.service`；
+  - Windows：`cproxy verge` 查看 `keepalive-gw` 任务行；若显示「待信任 CA」，以管理员运行一次安装脚本或将 `data_dir/tls/cproxy-h2-ca.crt` 导入系统受信任根证书（该 CA 带 `NameConstraints`，仅限 4 组 AI 域名，不会信任其他站点）。
+  - 注意 `:7895` 仅允许白名单 AI 主机 `:443` 的 `CONNECT`，其他目标会返回 `HTTP 403`（预期安全行为）。
+- **切节点后仍报地区错误或分裂出口**：
+  - 执行 `cproxy flush --stale` 或 `cproxy flush claude` 清理滞留在旧出口节点上的 HTTP/2 长连接。
+  - 若某节点反复触发 Claude 403 或 Gemini 地区限制，执行 `cproxy ban "<节点名>" --hours 24 --apply` 或 `cproxy ai-use claude` / `cproxy ai-use gemini` 切换合规出口。

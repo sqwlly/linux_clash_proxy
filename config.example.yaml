@@ -1,14 +1,58 @@
+# cproxy 源配置模板（~/.config/cproxy/config.yaml 或 %APPDATA%\cproxy\config.yaml）
+# 实际运行配置由 `cproxy render` 自动注入 AI 策略组、分流规则与 ChinaMax 规则集并写入 data_dir/runtime.yaml
+
 mixed-port: 7890
 allow-lan: false
 bind-address: 127.0.0.1
 mode: rule
 log-level: info
 ipv6: false
+
+# 控制器安全基线：默认仅监听回环地址；生产推荐改用 external-controller-tls + secret-file / secret-systemd-credential
 external-controller: 127.0.0.1:9090
-# 生产环境建议使用 external-controller-tls 与 secret-file / secret-systemd-credential
+# external-controller-tls: 127.0.0.1:9443
+# secret-file: ~/.config/cproxy/controller.secret
+# secret-systemd-credential: cproxy-controller-secret
 secret: ''
+
+# 输出与审计选项
 output-color: always
 output-icons: true
+# audit-journald: true
+
+# 订阅与定时刷新选项（填写后执行 cproxy refresh 自动更新）
+# subscription-url: https://your-airport.example.com/sub
+# subscriptions:
+#   - name: BackupAirport
+#     url: https://backup.example.com/sub
+#     groups: [PROXY]
+# refresh-groups: [AI-MANUAL, AI-GEMINI, AI-CLAUDE]
+
+# AI 出口偏好（可填完整节点名或地区码如 US / JP / SG / TW / KR / GB / DE）
+# ai-manual-prefer:
+#   - US
+#   - JP
+# ai-gemini-prefer:
+#   - TW
+#   - KR
+# ai-claude-prefer:
+#   - US
+#   - SG
+# max-ai-multiplier: 3.0
+
+# Windows / Clash Verge 旁路模式（执行 cproxy verge install 自动写入）
+# verge-mode: false
+
+# Linux TUN 透明代理（建议通过 `cproxy tun on --apply` 管理）
+# tun:
+#   enable: false
+#   stack: mixed
+#   device: cproxy-tun
+#   auto-route: true
+
+# 主动告警通知（也可通过 `cproxy notify set --webhook <URL>` 管理）
+# notify-webhook-url: ''
+# notify-desktop: false
 
 profile:
   store-selected: true
@@ -73,19 +117,18 @@ proxies:
     udp: true
 
 proxy-groups:
-  - name: SSRDOG
+  - name: PROXY
     type: select
     proxies:
       - Auto
-      - '🇸🇬 Singapore丨01'
-      - '🇸🇬 Singapore丨02'
-      - '🇺🇸 United States丨01'
-      - '🇺🇸 United States丨02'
+      - '🇸🇬 Singapore'
+      - '🇺🇸 United States'
+      - DIRECT
   - name: Auto
     type: fallback
     proxies:
-      - '🇸🇬 Singapore'
-      - '🇺🇸 United States'
+      - '🇸🇬 Singapore丨01'
+      - '🇺🇸 United States丨01'
     url: https://cp.cloudflare.com/generate_204
     interval: 300
   - name: '🇸🇬 Singapore'
@@ -100,55 +143,24 @@ proxy-groups:
       - '🇺🇸 United States丨02'
 
 rule-providers:
-  YouTube:
-    type: http
-    behavior: classical
-    url: https://example.invalid/rules/YouTube.yml
-    interval: 86400
-    path: ./ruleset/YouTube.yml
-  SteamCN:
-    type: http
-    behavior: classical
-    url: https://example.invalid/rules/SteamCN.yml
-    interval: 86400
-    path: ./ruleset/SteamCN.yml
-  Bahamut:
-    type: http
-    behavior: classical
-    url: https://example.invalid/rules/Bahamut.yml
-    interval: 86400
-    path: ./ruleset/Bahamut.yml
-  DMM:
-    type: http
-    behavior: classical
-    url: https://example.invalid/rules/DMM.yml
-    interval: 86400
-    path: ./ruleset/DMM.yml
   ChinaMax:
     type: http
     behavior: classical
-    url: https://example.invalid/rules/ChinaMax.yml
+    url: https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/ChinaMax/ChinaMax_Classical.yaml
     interval: 86400
     path: ./ruleset/ChinaMax.yml
 
 rules:
-  - DOMAIN,dog.ssrdog.com,SSRDOG
-  - DOMAIN,ic.adobe.io,REJECT
-  - DOMAIN-KEYWORD,linkedin,SSRDOG
-  - RULE-SET,SteamCN,DIRECT
-  - RULE-SET,Bahamut,🇸🇬 Singapore
-  - RULE-SET,DMM,🇺🇸 United States
   - RULE-SET,ChinaMax,DIRECT
   - DOMAIN,local.adguard.org,DIRECT
   - DOMAIN-SUFFIX,local,DIRECT
-  - IP-CIDR,127.0.0.0/8,DIRECT
-  - IP-CIDR,172.16.0.0/12,DIRECT
-  - IP-CIDR,192.168.0.0/16,DIRECT
-  - IP-CIDR,10.0.0.0/8,DIRECT
-  - IP-CIDR,17.0.0.0/8,DIRECT
-  - IP-CIDR,100.64.0.0/10,DIRECT
-  - IP-CIDR,224.0.0.0/4,DIRECT
-  - IP-CIDR,203.0.113.0/24,DIRECT
-  - IP-CIDR,192.0.2.0/24,DIRECT
-  - IP-CIDR6,fe80::/10,DIRECT
-  - MATCH,SSRDOG
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - IP-CIDR6,fc00::/7,DIRECT,no-resolve
+  - IP-CIDR6,fe80::/10,DIRECT,no-resolve
+  - GEOIP,CN,DIRECT,no-resolve
+  - MATCH,PROXY

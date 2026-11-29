@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from contextlib import closing
@@ -7,6 +8,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
+from ..ai_registry import (
+    CLAUDE_KEEPALIVE_HOSTS,
+    CLOUDCODE_KEEPALIVE_HOSTS,
+    OPENAI_KEEPALIVE_HOSTS,
+)
 from ..backend.api import APIBackend
 from ..config import AppPaths, traffic_db_file
 
@@ -85,10 +91,12 @@ def _conn_process(conn: dict[str, Any], agy_label: str | None = None) -> str:
     label = _normalize_process_label(process)
     host = str(metadata.get("host") or "").strip().lower()
     if any(k in label.lower() for k in ("cproxy", "python")):
-        if host in ("daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com"):
+        if host in CLOUDCODE_KEEPALIVE_HOSTS:
             return agy_label or _resolve_agy_process_label()
-        if host in ("chatgpt.com", "ws.chatgpt.com", "api.openai.com"):
+        if host in OPENAI_KEEPALIVE_HOSTS:
             return "codex"
+        if host in CLAUDE_KEEPALIVE_HOSTS:
+            return "claude"
     return label
 
 
@@ -220,12 +228,18 @@ class TrafficService:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(db_path, timeout=10)
         conn.row_factory = sqlite3.Row
+        if os.name != "nt":
+            try:
+                os.chmod(db_path, 0o600)
+            except OSError:
+                pass
         try:
             mode_row = conn.execute("PRAGMA journal_mode").fetchone()
             current_mode = str(mode_row[0]).lower() if mode_row else ""
             if current_mode != "wal":
                 conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=10000")
         except sqlite3.Error:
             pass
         existing_tables = {
@@ -237,10 +251,14 @@ class TrafficService:
         }
         if len(existing_tables) < 3:
             conn.executescript(_SCHEMA)
-        # 旧库迁移：connections_seen 补 process 列
+        # 旧库迁移：connections_seen 补 process 列（并发启动时容忍已由对端先加列）
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(connections_seen)")}
         if "process" not in columns:
-            conn.execute("ALTER TABLE connections_seen ADD COLUMN process TEXT NOT NULL DEFAULT ''")
+            try:
+                conn.execute("ALTER TABLE connections_seen ADD COLUMN process TEXT NOT NULL DEFAULT ''")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
         return conn
 
     @staticmethod
@@ -274,94 +292,106 @@ class TrafficService:
         hour = now.strftime("%H")
         now_text = now.isoformat(timespec="seconds")
 
-        with closing(self._connect()) as db, db:
-            self._merge_legacy_agy_rows(db, agy_label)
-            seen = {
-                row["id"]: row
-                for row in db.execute("SELECT * FROM connections_seen")
-            }
-            download_delta = 0
-            upload_delta = 0
-            active_ids: set[str] = set()
+        with closing(self._connect()) as db:
+            # 使用 BEGIN IMMEDIATE 在事务起点即获取写锁，避免 WAL 下多进程并发 collect()
+            # 先读后升级写锁直接报 `database is locked`（跳过 busy_timeout 等待）
+            db.isolation_level = None
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self._merge_legacy_agy_rows(db, agy_label)
+                seen = {
+                    row["id"]: row
+                    for row in db.execute("SELECT * FROM connections_seen")
+                }
+                download_delta = 0
+                upload_delta = 0
+                active_ids: set[str] = set()
 
-            for conn in connections:
-                conn_id = str(conn.get("id") or "")
-                if not conn_id:
-                    continue
-                active_ids.add(conn_id)
-                chain, rule, host = _conn_label(conn)
-                if chain == "H2-KEEPALIVE" or "H2-KEEPALIVE" in (conn.get("chains") or []):
-                    continue
-                download = int(conn.get("download") or 0)
-                upload = int(conn.get("upload") or 0)
-                previous = seen.get(conn_id)
-                if previous is not None:
-                    delta_download = max(0, download - int(previous["download"]))
-                    delta_upload = max(0, upload - int(previous["upload"]))
-                else:
-                    delta_download = download
-                    delta_upload = upload
-                download_delta += delta_download
-                upload_delta += delta_upload
+                for conn in connections:
+                    conn_id = str(conn.get("id") or "")
+                    if not conn_id:
+                        continue
+                    active_ids.add(conn_id)
+                    chain, rule, host = _conn_label(conn)
+                    if chain == "H2-KEEPALIVE" or "H2-KEEPALIVE" in (conn.get("chains") or []):
+                        continue
+                    download = int(conn.get("download") or 0)
+                    upload = int(conn.get("upload") or 0)
+                    previous = seen.get(conn_id)
+                    if previous is not None:
+                        delta_download = max(0, download - int(previous["download"]))
+                        delta_upload = max(0, upload - int(previous["upload"]))
+                    else:
+                        delta_download = download
+                        delta_upload = upload
+                    download_delta += delta_download
+                    upload_delta += delta_upload
 
-                db.execute(
-                    """
-                    INSERT INTO traffic_samples (day, hour, chain, rule, host, download, upload)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (day, hour, chain, rule, host) DO UPDATE SET
-                        download = download + excluded.download,
-                        upload = upload + excluded.upload
-                    """,
-                    (day, hour, chain, rule, host, delta_download, delta_upload),
-                )
-                process = _conn_process(conn, agy_label=agy_label)
-                db.execute(
-                    """
-                    INSERT INTO traffic_process_samples (day, hour, process, chain, download, upload)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (day, hour, process, chain) DO UPDATE SET
-                        download = download + excluded.download,
-                        upload = upload + excluded.upload
-                    """,
-                    (day, hour, process, chain, delta_download, delta_upload),
-                )
-                db.execute(
-                    """
-                    INSERT INTO connections_seen
-                        (id, host, rule, chain, download, upload, first_seen, last_seen, process)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (id) DO UPDATE SET
-                        host = excluded.host,
-                        rule = excluded.rule,
-                        chain = excluded.chain,
-                        download = excluded.download,
-                        upload = excluded.upload,
-                        last_seen = excluded.last_seen,
-                        process = excluded.process
-                    """,
-                    (conn_id, host, rule, chain, download, upload, now_text, now_text, process),
-                )
-
-            closed_ids = sorted(set(seen) - active_ids)
-            if closed_ids:
-                chunk_size = 500
-                for offset in range(0, len(closed_ids), chunk_size):
-                    batch = closed_ids[offset : offset + chunk_size]
-                    placeholders = ",".join("?" for _ in batch)
                     db.execute(
-                        f"DELETE FROM connections_seen WHERE id IN ({placeholders})",
-                        tuple(batch),
+                        """
+                        INSERT INTO traffic_samples (day, hour, chain, rule, host, download, upload)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (day, hour, chain, rule, host) DO UPDATE SET
+                            download = download + excluded.download,
+                            upload = upload + excluded.upload
+                        """,
+                        (day, hour, chain, rule, host, delta_download, delta_upload),
                     )
-            cutoff = (now - SEEN_RETENTION).isoformat(timespec="seconds")
-            db.execute("DELETE FROM connections_seen WHERE last_seen < ?", (cutoff,))
-            db.execute(
-                "DELETE FROM traffic_samples WHERE day < ?",
-                ((now - timedelta(days=SAMPLE_RETENTION_DAYS)).strftime("%Y-%m-%d"),),
-            )
-            db.execute(
-                "DELETE FROM traffic_process_samples WHERE day < ?",
-                ((now - timedelta(days=SAMPLE_RETENTION_DAYS)).strftime("%Y-%m-%d"),),
-            )
+                    process = _conn_process(conn, agy_label=agy_label)
+                    db.execute(
+                        """
+                        INSERT INTO traffic_process_samples (day, hour, process, chain, download, upload)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (day, hour, process, chain) DO UPDATE SET
+                            download = download + excluded.download,
+                            upload = upload + excluded.upload
+                        """,
+                        (day, hour, process, chain, delta_download, delta_upload),
+                    )
+                    db.execute(
+                        """
+                        INSERT INTO connections_seen
+                            (id, host, rule, chain, download, upload, first_seen, last_seen, process)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (id) DO UPDATE SET
+                            host = excluded.host,
+                            rule = excluded.rule,
+                            chain = excluded.chain,
+                            download = MAX(connections_seen.download, excluded.download),
+                            upload = MAX(connections_seen.upload, excluded.upload),
+                            last_seen = excluded.last_seen,
+                            process = excluded.process
+                        """,
+                        (conn_id, host, rule, chain, download, upload, now_text, now_text, process),
+                    )
+
+                closed_ids = sorted(set(seen) - active_ids)
+                if closed_ids:
+                    chunk_size = 500
+                    for offset in range(0, len(closed_ids), chunk_size):
+                        batch = closed_ids[offset : offset + chunk_size]
+                        placeholders = ",".join("?" for _ in batch)
+                        db.execute(
+                            f"DELETE FROM connections_seen WHERE id IN ({placeholders})",
+                            tuple(batch),
+                        )
+                cutoff = (now - SEEN_RETENTION).isoformat(timespec="seconds")
+                db.execute("DELETE FROM connections_seen WHERE last_seen < ?", (cutoff,))
+                db.execute(
+                    "DELETE FROM traffic_samples WHERE day < ?",
+                    ((now - timedelta(days=SAMPLE_RETENTION_DAYS)).strftime("%Y-%m-%d"),),
+                )
+                db.execute(
+                    "DELETE FROM traffic_process_samples WHERE day < ?",
+                    ((now - timedelta(days=SAMPLE_RETENTION_DAYS)).strftime("%Y-%m-%d"),),
+                )
+                db.execute("COMMIT")
+            except BaseException:
+                try:
+                    db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
 
         return CollectResult(
             connections=len(connections),

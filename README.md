@@ -38,8 +38,8 @@
    - 自动发现 Clash Verge 配置目录（`%APPDATA%\io.github.clash-verge-rev.clash-verge-rev`），读取控制器端口与密钥；
    - 将 AI 策略拓扑脚本直接写入 Clash Verge 的 `profiles\Script.js` 并在 `profiles.yaml` 中自动挂载启用；
    - 注册 Windows 登录无窗口后台自启任务（`cproxy-verge-daemon`）并立即拉起守护进程。
-2. 打开 Clash Verge 点击一次 **「订阅 (Profiles) → 刷新」** 即可生效。
-3. 在终端随时运行 **`cproxy verge`**（等价于 `cproxy verge status`），核验控制器、策略拓扑、分流规则、守护心跳、AI 探测健康与近期切流情况；持续探测异常或切流风暴会显示为降级。
+2. 安装脚本会自动尝试热重载当前 Clash Verge 运行配置；若提示未挂载策略组，打开 Clash Verge 点击一次 **「订阅 (Profiles) → 刷新」** 即可生效。
+3. 在终端随时运行 **`cproxy verge`**（等价于 `cproxy verge status`），核验控制器、策略拓扑、分流规则、`:7895` 保活网关、守护心跳、AI 探测健康与近期切流情况；持续探测异常或切流风暴会显示为降级。
 
 > 如需卸载后台自启任务，在 PowerShell 中运行：`.\setup-windows-verge.bat -Uninstall`
 
@@ -72,21 +72,29 @@ cproxy ai-status
 | 分类 | 命令 | 说明 |
 | :--- | :--- | :--- |
 | **状态与切换** | `cproxy status` | 查看代理运行状态、实时资源与按进程流量归因 |
-| | `cproxy ai-status` | 查看 `AI-MANUAL` / `AI-GEMINI` 当前出口、备用组与连通性 |
-| | `cproxy switch` | 交互式选择代理组与出口节点（也可传参 `cproxy switch <组> <节点>`） |
+| | `cproxy ai-status` | 查看 `AI-MANUAL` / `AI-GEMINI` / `AI-CLAUDE` 当前出口、备用组与连通性 |
+| | `cproxy switch` | 交互式选择代理组与出口节点（Linux & Windows 控制台原生支持；也可传参 `cproxy switch <组> <节点>`） |
+| | `cproxy speed [--watch]` | 查看实时上下行网速（支持持续刷新） |
+| | `cproxy prompt` | 输出精简状态片段供 Shell / tmux 状态栏嵌入 |
 | | `cproxy tui` | 启动终端可视化交互界面（TUI） |
-| **AI 调度控制** | `cproxy ai-use [codex\|gemini\|claude]` | 立即多轮探测并切换到最稳定的 AI 出口 |
+| **AI 调度控制** | `cproxy ai-use [codex\|gemini\|claude]` | 立即多轮探测并切换到最稳定的 AI 出口（自动匹配对应策略组） |
 | | `cproxy ai-watch` | 执行一次 AI 出口语义健康巡检与闲置连接回收 |
 | | `cproxy ai-rebalance` | 多轮探测全部候选节点，按稳定度重排优先级 |
-| | `cproxy ban <关键词> --hours 24` | 临时或永久屏蔽故障节点 |
+| | `cproxy h2-keepalive [--daemon]` | 启动本地 `:7895` HTTP/2 & WebSocket PING 保活网关（自动读取 `mixed-port`） |
+| | `cproxy flush [目标\|--stale]` | 精准断开分裂出口或指定进程/域名的陈旧长连接 |
+| | `cproxy ban <关键词> --hours 24` | 临时或永久屏蔽故障节点（`cproxy unban` 解除） |
 | | `cproxy rule add <域名/进程> <策略>` | 免改 YAML 添加自定义置顶分流规则 |
 | **订阅与维护** | `cproxy refresh` | 更新订阅、重渲染配置、无感热重载并探测分组 |
-| | `cproxy snapshots` / `cproxy rollback` | 查看历史配置快照 / 一键回滚到上一份可用配置 |
+| | `cproxy benchmark` | 生成各订阅源健康度评分卡（S/A/B/C 评级） |
+| | `cproxy snapshots` / `cproxy rollback` | 查看历史配置快照与差异 / 一键交互式回滚 |
+| | `cproxy export` / `cproxy import` | 导出（可选脱敏）与迁移配置及策略 Bundle |
+| | `cproxy notify set --webhook <URL>` | 配置异常切流/故障告警通知（Webhook 或桌面通知） |
 | | `cproxy tun on --apply` | 开启 Linux TUN 透明代理并热重载生效 |
 | **Clash Verge** | `cproxy verge` (`status`) | 查看旁路控制面、AI 出口、守护健康与近期切流状态 |
-| | `cproxy verge install` | 自动对接 Clash Verge 并注入全局扩展脚本 |
-| | `cproxy verge daemon` | 启动 Clash Verge 旁路常驻调度守护进程 |
+| | `cproxy verge install` | 自动对接 Clash Verge、注入全局扩展脚本并尝试热重载 |
+| | `cproxy verge daemon` | 启动 Clash Verge 旁路常驻调度守护进程（内嵌保活与偏好同步） |
 | **诊断与排障** | `cproxy why <域名或URL>` | 追查目标域名/IP 命中的分流规则与实际出口链路 |
+| | `cproxy ip-check` | 检测当前或指定节点出口 IP 的纯净度与风控评分 |
 | | `cproxy doctor` | 检查本地配置、内核与控制器状态并给出修复建议 |
 | | `cproxy traffic` | 查看按节点、规则、域名或进程统计的流量报表 |
 

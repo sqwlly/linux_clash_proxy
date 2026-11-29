@@ -49,7 +49,7 @@ def _subscription_doctor_check(paths: AppPaths, source_data: dict | None) -> Doc
 
 def _scheduler_doctor_check(paths: AppPaths) -> DoctorCheck | None:
     try:
-        from .services.verge import collect_scheduler_telemetry
+        from .services.telemetry import collect_scheduler_telemetry
 
         telemetry = collect_scheduler_telemetry(paths)
     except Exception:

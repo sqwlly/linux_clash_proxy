@@ -6,25 +6,54 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import ssl
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+from ..config import atomic_write_bytes as _config_atomic_write_bytes
+from ..config import atomic_write_text as _config_atomic_write_text
+from . import h2_certs as _h2_certs
+from .h2_certs import (
+    ANTHROPIC_API_HOST as ANTHROPIC_API_HOST,
+)
+from .h2_certs import (
+    CA_COMMON_NAME as CA_COMMON_NAME,
+)
+from .h2_certs import (
+    CA_PERMITTED_DNS_SUBTREES as CA_PERMITTED_DNS_SUBTREES,
+)
+from .h2_certs import (
+    CLOUDCODE_HOST as CLOUDCODE_HOST,
+)
+from .h2_certs import (
+    LEAF_CERT_SANS as LEAF_CERT_SANS,
+)
+from .h2_certs import (
+    LEAF_SAN_VERSION as LEAF_SAN_VERSION,
+)
+from .h2_certs import (
+    _generate_certs_with_cryptography as _generate_certs_with_cryptography,
+)
+from .h2_certs import (
+    _is_posix_root as _is_posix_root,
+)
+from .h2_certs import (
+    _make_temp_file as _make_temp_file,
+)
+from .h2_certs import (
+    is_windows_admin as is_windows_admin,
+)
 
 DEFAULT_KEEPALIVE_HOST = "127.0.0.1"
 DEFAULT_KEEPALIVE_PORT = 7895
 DEFAULT_UPSTREAM_PROXY_HOST = "127.0.0.1"
 DEFAULT_UPSTREAM_PROXY_PORT = 7890
-CLOUDCODE_HOST = "daily-cloudcode-pa.googleapis.com"
-ANTHROPIC_API_HOST = "api.anthropic.com"
 H1_TO_H2_HOSTS = frozenset(
     {
         CLOUDCODE_HOST,
@@ -42,18 +71,6 @@ KEEPALIVE_HOSTS = frozenset(
         ANTHROPIC_API_HOST,
     }
 )
-LEAF_CERT_SANS = (
-    CLOUDCODE_HOST,
-    "*.googleapis.com",
-    "chatgpt.com",
-    "*.chatgpt.com",
-    "openai.com",
-    "*.openai.com",
-    ANTHROPIC_API_HOST,
-    "*.anthropic.com",
-)
-LEAF_SAN_VERSION = "v3:googleapis+chatgpt+openai+anthropic"
-CA_COMMON_NAME = "cproxy Local H2 Keepalive CA"
 # 上游 Cloudflare 按 TLS 指纹挑战。stdlib OpenSSL 会得到 Cf-Mitigated，
 # 同一出口上完整 Chrome 指纹可以到达源站（401，缺登录态）。
 _UPSTREAM_CHROME_FINGERPRINT = "chrome:stable"
@@ -66,6 +83,12 @@ PING_INTERVAL_SEC = 4.5
 H2_PING_INTERVAL_SEC = 25.0
 H2_MAX_PINGS_WITHOUT_DATA = 18
 H2_MAX_IDLE_PINGS = 4
+H2_IDLE_SESSION_TIMEOUT_SEC = 300.0
+RAW_PIPE_IDLE_TIMEOUT_SEC = 600.0
+TLS_HANDSHAKE_TIMEOUT_SEC = 15.0
+MAX_CONCURRENT_SESSIONS = 256
+# RFC 9113 §7 GOAWAY(last_stream_id=0, error_code=0x0d HTTP_1_1_REQUIRED)
+_H2_GOAWAY_HTTP_1_1_REQUIRED = b"\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0d"
 SSE_DOWNSTREAM_KEEPALIVE_SEC = 45.0
 WS_IDLE_PING_INTERVAL_SEC = 35.0
 WS_PRE_REPLY_TURN_TIMEOUT_SEC = 600.0
@@ -92,275 +115,29 @@ _SS_BYTES_SENT_RE = re.compile(r"\bbytes_sent:(\d+)\b")
 
 
 def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            if sys.platform != "win32":
-                os.fchmod(fh.fileno(), mode)
-            fh.write(data)
-            fh.flush()
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    _config_atomic_write_bytes(path, data, mode=mode)
 
 
 def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
-    _atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
-
-
-def is_windows_admin() -> bool:
-    if sys.platform != "win32":
-        return False
-    try:
-        import ctypes
-
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
-
-
-def _is_posix_root() -> bool:
-    geteuid = getattr(os, "geteuid", None)
-    return bool(callable(geteuid) and geteuid() == 0)
+    _config_atomic_write_text(path, text, mode=mode)
 
 
 def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            from ctypes import wintypes
+    from ..config import is_pid_alive
 
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel32.OpenProcess.restype = wintypes.HANDLE
-            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel32.CloseHandle.restype = wintypes.BOOL
-            handle = kernel32.OpenProcess(0x1000, False, pid)
-            if not handle:
-                return False
-            try:
-                exit_code = wintypes.DWORD()
-                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                    return False
-                return exit_code.value == 259
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:
-            return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
-def is_local_ca_trusted(ca_crt: Path) -> bool:
-    """检查本地保活 Root CA 是否已被当前操作系统根证书库信任（零弹窗只读检查）。"""
-    if not ca_crt.is_file():
-        return False
-    try:
-        target_der = ssl.PEM_cert_to_DER_cert(ca_crt.read_text(encoding="utf-8"))
-    except Exception:
-        return False
-
-    if sys.platform == "win32" and hasattr(ssl, "enum_certificates"):
-        try:
-            for der_bytes, encoding_type, _trust in ssl.enum_certificates("ROOT"):
-                if encoding_type == "x509_asn" and der_bytes == target_der:
-                    return True
-        except Exception:
-            pass
-        return False
-
-    for anchor in _SYSTEM_CA_ANCHOR_PATHS:
-        try:
-            if anchor.is_file() and ssl.PEM_cert_to_DER_cert(anchor.read_text(encoding="utf-8")) == target_der:
-                return True
-        except Exception:
-            continue
-    return (ca_crt.parent / "ca-trust.installed").is_file()
+    return is_pid_alive(pid)
 
 
 def _win_no_window_kwargs() -> dict[str, Any]:
-    if sys.platform == "win32":
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        if flags:
-            return {"creationflags": flags}
-    return {}
+    return _h2_certs._win_no_window_kwargs(subprocess_mod=subprocess)
+
+
+def is_local_ca_trusted(ca_crt: Path) -> bool:
+    return _h2_certs.is_local_ca_trusted(ca_crt, anchor_paths=_SYSTEM_CA_ANCHOR_PATHS)
 
 
 def _leaf_cert_needs_renewal(leaf_crt: Path, san_marker: Path) -> bool:
-    if not leaf_crt.is_file() or not san_marker.is_file():
-        return True
-    try:
-        if san_marker.read_text(encoding="utf-8").strip() != LEAF_SAN_VERSION:
-            return True
-    except OSError:
-        return True
-    try:
-        from cryptography import x509
-
-        cert = x509.load_pem_x509_certificate(leaf_crt.read_bytes())
-        not_after = getattr(cert, "not_valid_after_utc", None)
-        if not_after is None:
-            not_after = cert.not_valid_after.replace(tzinfo=timezone.utc)
-        return (not_after - datetime.now(timezone.utc)) < timedelta(days=30)
-    except ImportError:
-        pass
-    except Exception:
-        return True
-    try:
-        proc = subprocess.run(
-            ["openssl", "x509", "-checkend", str(30 * 86400), "-noout", "-in", str(leaf_crt)],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5.0,
-            **_win_no_window_kwargs(),
-        )
-        return proc.returncode != 0
-    except Exception:
-        return False
-
-
-def _generate_certs_with_cryptography(
-    ca_key_path: Path,
-    ca_crt_path: Path,
-    leaf_key_path: Path,
-    leaf_crt_path: Path,
-    *,
-    need_ca: bool,
-    need_leaf: bool,
-) -> bool:
-    try:
-        from cryptography import x509
-        from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import rsa
-        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-    except Exception:
-        return False
-
-    now = datetime.now(timezone.utc)
-    ca_priv: Any
-    if need_ca:
-        ca_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, CA_COMMON_NAME)])
-        ca_ski = x509.SubjectKeyIdentifier.from_public_key(ca_priv.public_key())
-        ca_cert = (
-            x509.CertificateBuilder()
-            .subject_name(ca_name)
-            .issuer_name(ca_name)
-            .public_key(ca_priv.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - timedelta(days=1))
-            .not_valid_after(now + timedelta(days=3650))
-            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-            .add_extension(
-                x509.KeyUsage(
-                    digital_signature=True,
-                    content_commitment=False,
-                    key_encipherment=False,
-                    data_encipherment=False,
-                    key_agreement=False,
-                    key_cert_sign=True,
-                    crl_sign=True,
-                    encipher_only=False,
-                    decipher_only=False,
-                ),
-                critical=True,
-            )
-            .add_extension(ca_ski, critical=False)
-            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski), critical=False)
-            .sign(private_key=ca_priv, algorithm=hashes.SHA256())
-        )
-        _atomic_write_bytes(
-            ca_key_path,
-            ca_priv.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.TraditionalOpenSSL,
-                encryption_algorithm=serialization.NoEncryption(),
-            ),
-            mode=0o600,
-        )
-        _atomic_write_bytes(ca_crt_path, ca_cert.public_bytes(serialization.Encoding.PEM), mode=0o644)
-    else:
-        ca_priv = serialization.load_pem_private_key(ca_key_path.read_bytes(), password=None)
-        ca_cert = x509.load_pem_x509_certificate(ca_crt_path.read_bytes())
-
-    if need_leaf:
-        leaf_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, CLOUDCODE_HOST)])
-        leaf_ski = x509.SubjectKeyIdentifier.from_public_key(leaf_priv.public_key())
-        try:
-            ca_ski_ext = ca_cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value
-            aki = x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski_ext)
-        except Exception:
-            aki = x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_priv.public_key())
-
-        leaf_cert = (
-            x509.CertificateBuilder()
-            .subject_name(leaf_name)
-            .issuer_name(ca_cert.subject)
-            .public_key(leaf_priv.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - timedelta(days=1))
-            .not_valid_after(now + timedelta(days=365))
-            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-            .add_extension(
-                x509.KeyUsage(
-                    digital_signature=True,
-                    content_commitment=False,
-                    key_encipherment=True,
-                    data_encipherment=False,
-                    key_agreement=False,
-                    key_cert_sign=False,
-                    crl_sign=False,
-                    encipher_only=False,
-                    decipher_only=False,
-                ),
-                critical=True,
-            )
-            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
-            .add_extension(x509.SubjectAlternativeName([x509.DNSName(h) for h in LEAF_CERT_SANS]), critical=False)
-            .add_extension(leaf_ski, critical=False)
-            .add_extension(aki, critical=False)
-            .sign(private_key=ca_priv, algorithm=hashes.SHA256())
-        )
-        _atomic_write_bytes(
-            leaf_key_path,
-            leaf_priv.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.TraditionalOpenSSL,
-                encryption_algorithm=serialization.NoEncryption(),
-            ),
-            mode=0o600,
-        )
-        _atomic_write_bytes(leaf_crt_path, leaf_cert.public_bytes(serialization.Encoding.PEM), mode=0o644)
-    return True
-
-
-def _make_temp_file(parent: Path, prefix: str, suffix: str, *, mode: int = 0o600) -> Path:
-    fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=prefix, suffix=suffix)
-    try:
-        if sys.platform != "win32":
-            os.fchmod(fd, mode)
-    finally:
-        os.close(fd)
-    return Path(tmp_name)
+    return _h2_certs._leaf_cert_needs_renewal(leaf_crt, san_marker, subprocess_mod=subprocess)
 
 
 def _generate_certs_with_openssl(
@@ -373,114 +150,16 @@ def _generate_certs_with_openssl(
     need_ca: bool,
     need_leaf: bool,
 ) -> None:
-    if need_ca:
-        tmp_ca_key = _make_temp_file(tls_dir, ".cproxy-h2-ca.key.", ".tmp", mode=0o600)
-        tmp_ca_crt = _make_temp_file(tls_dir, ".cproxy-h2-ca.crt.", ".tmp", mode=0o644)
-        try:
-            subprocess.run(
-                [
-                    "openssl",
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "rsa:2048",
-                    "-nodes",
-                    "-keyout",
-                    str(tmp_ca_key),
-                    "-out",
-                    str(tmp_ca_crt),
-                    "-days",
-                    "3650",
-                    "-subj",
-                    f"/CN={CA_COMMON_NAME}",
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                **_win_no_window_kwargs(),
-            )
-            if sys.platform != "win32":
-                os.chmod(tmp_ca_key, 0o600)
-                os.chmod(tmp_ca_crt, 0o644)
-            os.replace(tmp_ca_key, ca_key_path)
-            os.replace(tmp_ca_crt, ca_crt_path)
-        except BaseException:
-            for p in (tmp_ca_key, tmp_ca_crt):
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            raise
-
-    if need_leaf:
-        tmp_csr = _make_temp_file(tls_dir, ".cloudcode.csr.", ".tmp", mode=0o600)
-        tmp_ext = _make_temp_file(tls_dir, ".cloudcode.ext.", ".tmp", mode=0o600)
-        tmp_leaf_key = _make_temp_file(tls_dir, ".cloudcode.key.", ".tmp", mode=0o600)
-        tmp_leaf_crt = _make_temp_file(tls_dir, ".cloudcode.crt.", ".tmp", mode=0o644)
-        try:
-            san_csv = ",".join(f"DNS:{h}" for h in LEAF_CERT_SANS)
-            tmp_ext.write_text(
-                "authorityKeyIdentifier=keyid,issuer\n"
-                "basicConstraints=critical,CA:FALSE\n"
-                "keyUsage = critical, digitalSignature, keyEncipherment\n"
-                "extendedKeyUsage = serverAuth\n"
-                f"subjectAltName = {san_csv}\n",
-                encoding="utf-8",
-            )
-            subprocess.run(
-                [
-                    "openssl",
-                    "req",
-                    "-newkey",
-                    "rsa:2048",
-                    "-nodes",
-                    "-keyout",
-                    str(tmp_leaf_key),
-                    "-out",
-                    str(tmp_csr),
-                    "-subj",
-                    f"/CN={CLOUDCODE_HOST}",
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                **_win_no_window_kwargs(),
-            )
-            subprocess.run(
-                [
-                    "openssl",
-                    "x509",
-                    "-req",
-                    "-in",
-                    str(tmp_csr),
-                    "-CA",
-                    str(ca_crt_path),
-                    "-CAkey",
-                    str(ca_key_path),
-                    "-CAcreateserial",
-                    "-out",
-                    str(tmp_leaf_crt),
-                    "-days",
-                    "365",
-                    "-extfile",
-                    str(tmp_ext),
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                **_win_no_window_kwargs(),
-            )
-            if sys.platform != "win32":
-                os.chmod(tmp_leaf_key, 0o600)
-                os.chmod(tmp_leaf_crt, 0o644)
-            os.replace(tmp_leaf_key, leaf_key_path)
-            os.replace(tmp_leaf_crt, leaf_crt_path)
-        finally:
-            for p in (tmp_csr, tmp_ext, tmp_leaf_key, tmp_leaf_crt):
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
+    _h2_certs._generate_certs_with_openssl(
+        tls_dir,
+        ca_key_path,
+        ca_crt_path,
+        leaf_key_path,
+        leaf_crt_path,
+        need_ca=need_ca,
+        need_leaf=need_leaf,
+        subprocess_mod=subprocess,
+    )
 
 
 def _install_system_ca_trust(
@@ -489,67 +168,13 @@ def _install_system_ca_trust(
     *,
     allow_user_prompt: bool = False,
 ) -> None:
-    if sys.platform == "win32":
-        if is_local_ca_trusted(ca_crt):
-            if not trust_marker.exists():
-                _atomic_write_text(trust_marker, str(time.time()), mode=0o600)
-            return
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        if is_windows_admin():
-            subprocess.run(
-                ["certutil.exe", "-addstore", "-f", "Root", str(ca_crt)],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=15.0,
-                creationflags=creationflags,
-            )
-        elif allow_user_prompt:
-            subprocess.run(
-                ["certutil.exe", "-user", "-addstore", "-f", "Root", str(ca_crt)],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=60.0,
-                creationflags=creationflags,
-            )
-        if is_local_ca_trusted(ca_crt):
-            _atomic_write_text(trust_marker, str(time.time()), mode=0o600)
-        return
-
-    if not _is_posix_root():
-        return
-
-    rhel_dir = Path("/etc/pki/ca-trust/source/anchors")
-    deb_dir = Path("/usr/local/share/ca-certificates")
-    if rhel_dir.is_dir():
-        anchor_file = rhel_dir / "cproxy-h2-ca.crt"
-        need_update = not anchor_file.exists() or anchor_file.read_bytes() != ca_crt.read_bytes()
-        if need_update:
-            shutil.copyfile(ca_crt, anchor_file)
-            subprocess.run(
-                ["update-ca-trust"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            _atomic_write_text(trust_marker, str(time.time()), mode=0o600)
-        elif not trust_marker.exists():
-            _atomic_write_text(trust_marker, str(anchor_file.stat().st_mtime), mode=0o600)
-    elif deb_dir.is_dir():
-        anchor_file = deb_dir / "cproxy-h2-ca.crt"
-        need_update = not anchor_file.exists() or anchor_file.read_bytes() != ca_crt.read_bytes()
-        if need_update:
-            shutil.copyfile(ca_crt, anchor_file)
-            subprocess.run(
-                ["update-ca-certificates"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            _atomic_write_text(trust_marker, str(time.time()), mode=0o600)
-        elif not trust_marker.exists():
-            _atomic_write_text(trust_marker, str(anchor_file.stat().st_mtime), mode=0o600)
+    _h2_certs._install_system_ca_trust(
+        ca_crt,
+        trust_marker,
+        allow_user_prompt=allow_user_prompt,
+        anchor_paths=_SYSTEM_CA_ANCHOR_PATHS,
+        subprocess_mod=subprocess,
+    )
 
 
 def ensure_local_ca_and_leaf_cert(
@@ -558,83 +183,33 @@ def ensure_local_ca_and_leaf_cert(
     install_system_trust: bool = True,
     allow_user_prompt: bool = False,
 ) -> tuple[Path, Path, Path, float]:
-    """确保本地 H2/WebSocket 保活网关的 Root CA 与多域名叶子证书（Cloud Code + ChatGPT/Codex）就绪。
-
-    返回 `(ca_cert_path, leaf_cert_path, leaf_key_path, trust_installed_mtime)`。
-    """
-    tls_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if sys.platform != "win32":
-        try:
-            os.chmod(tls_dir, 0o700)
-        except OSError:
-            pass
-    ca_key = tls_dir / "cproxy-h2-ca.key"
-    ca_crt = tls_dir / "cproxy-h2-ca.crt"
-    leaf_key = tls_dir / "cloudcode.key"
-    leaf_crt = tls_dir / "cloudcode.crt"
-    san_marker = tls_dir / "cloudcode.sans"
-    trust_marker = tls_dir / "ca-trust.installed"
-
-    need_ca = not ca_crt.exists() or not ca_key.exists()
-    need_leaf = need_ca or not leaf_key.exists() or _leaf_cert_needs_renewal(leaf_crt, san_marker)
-
-    if need_ca or need_leaf:
-        ok = _generate_certs_with_cryptography(
-            ca_key,
-            ca_crt,
-            leaf_key,
-            leaf_crt,
-            need_ca=need_ca,
-            need_leaf=need_leaf,
-        )
-        if not ok:
-            _generate_certs_with_openssl(
-                tls_dir,
-                ca_key,
-                ca_crt,
-                leaf_key,
-                leaf_crt,
-                need_ca=need_ca,
-                need_leaf=need_leaf,
-            )
-        _atomic_write_text(san_marker, f"{LEAF_SAN_VERSION}\n", mode=0o644)
-
-    if sys.platform != "win32":
-        for key_path in (ca_key, leaf_key):
-            if key_path.exists():
-                try:
-                    os.chmod(key_path, 0o600)
-                except OSError:
-                    pass
-
-    if install_system_trust:
-        _install_system_ca_trust(ca_crt, trust_marker, allow_user_prompt=allow_user_prompt)
-
-    anchor_file = next((p for p in _SYSTEM_CA_ANCHOR_PATHS if p.exists()), None)
-
-    if anchor_file is not None:
-        trust_mtime = anchor_file.stat().st_mtime
-    elif trust_marker.exists():
-        try:
-            trust_mtime = float(trust_marker.read_text(encoding="utf-8").strip())
-        except ValueError:
-            trust_mtime = trust_marker.stat().st_mtime
-    else:
-        trust_mtime = ca_crt.stat().st_mtime
-    return ca_crt, leaf_crt, leaf_key, trust_mtime
+    return _h2_certs.ensure_local_ca_and_leaf_cert(
+        tls_dir,
+        install_system_trust=install_system_trust,
+        allow_user_prompt=allow_user_prompt,
+        anchor_paths=_SYSTEM_CA_ANCHOR_PATHS,
+        subprocess_mod=subprocess,
+    )
 
 
 def _proc_start_time(pid: int) -> float:
+    if sys.platform == "win32":
+        return 0.0
     try:
         stat_fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
         starttime_ticks = int(stat_fields[19])
-        clk_tck = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+        sysconf_fn = getattr(os, "sysconf", None)
+        sysconf_names = getattr(os, "sysconf_names", {})
+        clk_tck = int(sysconf_fn(sysconf_names["SC_CLK_TCK"])) if callable(sysconf_fn) else 100
         for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("btime "):
                 return int(line.split()[1]) + (starttime_ticks / clk_tck)
     except Exception:
         pass
-    return os.stat(f"/proc/{pid}").st_mtime
+    try:
+        return os.stat(f"/proc/{pid}").st_mtime
+    except OSError:
+        return 0.0
 
 
 def _load_utls():
@@ -651,18 +226,22 @@ def _upstream_client_context(alpn: list[str]) -> ssl.SSLContext:
     请求因此失败。这里换成 Chrome 的 ClientHello；客户端自己的 HTTP/2 帧
     仍原样转发，PING 注入逻辑不变。`utls` 缺失时退回 stdlib，行为与旧版相同。
     """
-    ctx: Any
+    ctx: Any = None
     try:
         utls_mod = _load_utls()
     except ImportError:
-        ctx = ssl.create_default_context()
-    else:
+        utls_mod = None
+    if utls_mod is not None:
         try:
-            ctx = utls_mod.create_default_context()
-            ctx.set_fingerprint(_UPSTREAM_CHROME_FINGERPRINT)
+            candidate = utls_mod.create_default_context()
+            candidate.set_fingerprint(_UPSTREAM_CHROME_FINGERPRINT)
+            candidate.set_alpn_protocols(alpn)
+            ctx = candidate
         except Exception:
-            ctx = ssl.create_default_context()
-    ctx.set_alpn_protocols(alpn)
+            ctx = None
+    if ctx is None:
+        ctx = ssl.create_default_context()
+        ctx.set_alpn_protocols(alpn)
     return ctx
 
 
@@ -721,11 +300,19 @@ def client_prefers_passthrough(
         return False
 
 
-async def _pipe_raw(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def _pipe_raw(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    *,
+    idle_timeout: float = RAW_PIPE_IDLE_TIMEOUT_SEC,
+) -> None:
     eof_reached = False
     try:
         while True:
-            chunk = await reader.read(65536)
+            if idle_timeout > 0:
+                chunk = await asyncio.wait_for(reader.read(65536), timeout=idle_timeout)
+            else:
+                chunk = await reader.read(65536)
             if not chunk:
                 eof_reached = True
                 break
@@ -837,7 +424,15 @@ def _flush_h2_keepalive_stats_sync(stats_path: Path) -> None:
             _atomic_write_text(stats_path, json.dumps(cur, ensure_ascii=False), mode=0o600)
             _STATS_LAST_FLUSH[resolved] = time.monotonic()
         except Exception:
-            pass
+            # 落盘失败时回滚未提交的 deltas/overrides，防止 active_sessions 永久漂移
+            if overrides:
+                ov_map = _STATS_PENDING_OVERRIDES.setdefault(resolved, {})
+                for field_name, val in overrides.items():
+                    ov_map.setdefault(field_name, val)
+            if deltas:
+                d_map = _STATS_PENDING_DELTAS.setdefault(resolved, {})
+                for field_name, delta in deltas.items():
+                    d_map[field_name] = d_map.get(field_name, 0) + int(delta)
 
 
 def _update_h2_keepalive_stats(
@@ -953,6 +548,7 @@ async def _forward_h2_frames_with_ping(
     upstream_lock = asyncio.Lock()
     client_lock = asyncio.Lock()
     active_streams: set[int] = set()
+    server_closed_streams: set[int] = set()
     state: dict[str, float | int | bool] = {
         "last_io": time.monotonic(),
         "closed": False,
@@ -963,7 +559,10 @@ async def _forward_h2_frames_with_ping(
     async def c2u() -> None:
         try:
             while True:
-                hdr = await client_r.readexactly(9)
+                if not active_streams:
+                    hdr = await asyncio.wait_for(client_r.readexactly(9), timeout=H2_IDLE_SESSION_TIMEOUT_SEC)
+                else:
+                    hdr = await client_r.readexactly(9)
                 length = int.from_bytes(hdr[0:3], "big")
                 if length > H2_MAX_FRAME_PAYLOAD_BYTES:
                     raise ValueError(f"HTTP/2 client frame payload {length} exceeds limit")
@@ -973,10 +572,13 @@ async def _forward_h2_frames_with_ping(
                 if stream_id > 0:
                     if ftype in (0x00, 0x01):  # DATA / HEADERS
                         state["pings_without_data"] = 0
-                    if ftype == 0x01:  # HEADERS
+                    if ftype == 0x01 and stream_id not in server_closed_streams:  # HEADERS
                         active_streams.add(stream_id)
                     elif ftype == 0x03:  # RST_STREAM
                         active_streams.discard(stream_id)
+                        if len(server_closed_streams) > 4096:
+                            server_closed_streams.clear()
+                        server_closed_streams.add(stream_id)
                 elif ftype == 0x07:  # GOAWAY
                     state["goaway"] = True
                 async with upstream_lock:
@@ -1000,10 +602,11 @@ async def _forward_h2_frames_with_ping(
                 if stream_id > 0:
                     if ftype in (0x00, 0x01):  # DATA / HEADERS
                         state["pings_without_data"] = 0
-                    if ftype in (0x00, 0x01) and (flags & 0x01):  # END_STREAM
+                    if (ftype in (0x00, 0x01) and (flags & 0x01)) or ftype == 0x03:  # END_STREAM / RST_STREAM
                         active_streams.discard(stream_id)
-                    elif ftype == 0x03:  # RST_STREAM
-                        active_streams.discard(stream_id)
+                        if len(server_closed_streams) > 4096:
+                            server_closed_streams.clear()
+                        server_closed_streams.add(stream_id)
                 elif ftype == 0x07:  # GOAWAY
                     state["goaway"] = True
                 elif ftype == 0x06 and (flags & 0x01) and payload.startswith(b"cproxy"):
@@ -1510,6 +1113,19 @@ async def _bridge_http1_client_to_h2_upstream(
         "pings_without_data": 0,
     }
 
+    def _safe_h1_header_pair(hk: bytes, hv: bytes) -> bool:
+        return (
+            bool(hk)
+            and b"\r" not in hk
+            and b"\n" not in hk
+            and b":" not in hk
+            and b"\r" not in hv
+            and b"\n" not in hv
+        )
+
+    async def _drain_upstream_unlocked() -> None:
+        await upstream_w.drain()
+
     async def _send_h2_body_chunk(st: _H1H2StreamContext, buf: bytes, *, end_stream: bool) -> None:
         mv = memoryview(buf)
         offset = 0
@@ -1518,6 +1134,7 @@ async def _bridge_http1_client_to_h2_upstream(
             if state["closed"] or st.done_fut.done():
                 raise ConnectionError("H2 stream closed while uploading request body")
             sent_now = False
+            need_drain = False
             async with h2_lock:
                 if state["closed"] or st.done_fut.done():
                     raise ConnectionError("H2 stream closed while uploading request body")
@@ -1531,30 +1148,39 @@ async def _bridge_http1_client_to_h2_upstream(
                     out = conn.data_to_send()
                     if out:
                         upstream_w.write(out)
-                        await upstream_w.drain()
+                        need_drain = True
                     state["last_io"] = time.monotonic()
                     state["pings_without_data"] = 0
                     sent_now = True
                 else:
                     flow_event.clear()
+            # 在释放 h2_lock 后执行 drain，避免背压期间阻塞 u2c() 处理上游 WindowUpdated/GOAWAY
+            if need_drain:
+                await _drain_upstream_unlocked()
             if not sent_now:
                 await flow_event.wait()
 
         if total == 0 and end_stream:
+            need_drain = False
             async with h2_lock:
                 if not state["closed"] and not st.done_fut.done():
                     conn.end_stream(st.stream_id)
                     out = conn.data_to_send()
                     if out:
                         upstream_w.write(out)
-                        await upstream_w.drain()
+                        need_drain = True
                     state["last_io"] = time.monotonic()
                     state["pings_without_data"] = 0
+            if need_drain:
+                await _drain_upstream_unlocked()
 
     async def c2u() -> None:
         try:
             while not state["closed"] and not state["goaway"]:
-                hdr_block = await _read_http1_header_block(client_r)
+                hdr_block = await asyncio.wait_for(
+                    _read_http1_header_block(client_r),
+                    timeout=H2_IDLE_SESSION_TIMEOUT_SEC,
+                )
                 if not hdr_block:
                     break
                 raw_lines = hdr_block.rstrip(b"\r\n").split(b"\r\n")
@@ -1661,6 +1287,7 @@ async def _bridge_http1_client_to_h2_upstream(
                     h2_headers.append((k_lc, v_val))
 
                 has_body = req_chunked or (req_content_length is not None and req_content_length > 0)
+                need_hdr_drain = False
                 async with h2_lock:
                     if state["closed"] or state["goaway"]:
                         break
@@ -1677,9 +1304,11 @@ async def _bridge_http1_client_to_h2_upstream(
                     out = conn.data_to_send()
                     if out:
                         upstream_w.write(out)
-                        await upstream_w.drain()
+                        need_hdr_drain = True
                     state["last_io"] = time.monotonic()
                     state["pings_without_data"] = 0
+                if need_hdr_drain:
+                    await _drain_upstream_unlocked()
 
                 if req_chunked:
                     while True:
@@ -1713,15 +1342,18 @@ async def _bridge_http1_client_to_h2_upstream(
                                         req_trailers.append((tk_lc, tv.strip()))
                             st.req_body_complete = True
                             if req_trailers:
+                                need_tr_drain = False
                                 async with h2_lock:
                                     if not state["closed"] and not st.done_fut.done():
                                         conn.send_headers(stream_id, req_trailers, end_stream=True)
                                         out = conn.data_to_send()
                                         if out:
                                             upstream_w.write(out)
-                                            await upstream_w.drain()
+                                            need_tr_drain = True
                                         state["last_io"] = time.monotonic()
                                         state["pings_without_data"] = 0
+                                if need_tr_drain:
+                                    await _drain_upstream_unlocked()
                             else:
                                 await _send_h2_body_chunk(st, b"", end_stream=True)
                             break
@@ -1758,6 +1390,7 @@ async def _bridge_http1_client_to_h2_upstream(
                 if not raw:
                     break
                 wake_flow = False
+                need_ack_drain = False
                 async with h2_lock:
                     events = conn.receive_data(raw)
                     for ev in events:
@@ -1781,8 +1414,10 @@ async def _bridge_http1_client_to_h2_upstream(
                     out = conn.data_to_send()
                     if out:
                         upstream_w.write(out)
-                        await upstream_w.drain()
+                        need_ack_drain = True
                     state["last_io"] = time.monotonic()
+                if need_ack_drain:
+                    await _drain_upstream_unlocked()
 
                 if wake_flow:
                     flow_event.set()
@@ -1796,8 +1431,13 @@ async def _bridge_http1_client_to_h2_upstream(
                         info_hdrs: list[bytes] = []
                         for hk, hv in ev.headers:
                             if hk == b":status":
-                                status_b = hv
-                            elif not hk.startswith(b":") and hk.lower() not in _H1_HOP_BY_HOP_HEADERS:
+                                if b"\r" not in hv and b"\n" not in hv:
+                                    status_b = hv
+                            elif (
+                                not hk.startswith(b":")
+                                and hk.lower() not in _H1_HOP_BY_HOP_HEADERS
+                                and _safe_h1_header_pair(hk, hv)
+                            ):
                                 info_hdrs.append(hk + b": " + hv)
                         phrase = _http_status_phrase(status_b)
                         block = b"HTTP/1.1 " + status_b + b" " + phrase + b"\r\n"
@@ -1823,8 +1463,11 @@ async def _bridge_http1_client_to_h2_upstream(
                         for hk, hv in ev.headers:
                             hk_lc = hk.lower()
                             if hk == b":status":
-                                status_b = hv
+                                if b"\r" not in hv and b"\n" not in hv:
+                                    status_b = hv
                             elif hk.startswith(b":") or hk_lc in _H1_HOP_BY_HOP_HEADERS:
+                                continue
+                            elif not _safe_h1_header_pair(hk, hv):
                                 continue
                             else:
                                 if hk_lc == b"content-type" and b"text/event-stream" in hv.lower():
@@ -1901,7 +1544,11 @@ async def _bridge_http1_client_to_h2_upstream(
                         st = active_streams.get(ev.stream_id)
                         if st is not None:
                             for hk, hv in ev.headers:
-                                if hk.startswith(b":") or hk.lower() in _H1_HOP_BY_HOP_HEADERS:
+                                if (
+                                    hk.startswith(b":")
+                                    or hk.lower() in _H1_HOP_BY_HOP_HEADERS
+                                    or not _safe_h1_header_pair(hk, hv)
+                                ):
                                     continue
                                 entry_size = len(hk) + len(hv) + 4
                                 if st.trailer_bytes + entry_size > _MAX_H1_TRAILER_BYTES:
@@ -2022,6 +1669,10 @@ async def _bridge_http1_client_to_h2_upstream(
                         if not st.done_fut.done():
                             st.done_fut.set_result(False)
                     break
+                if not active_streams and (time.monotonic() - float(state["last_io"])) >= H2_IDLE_SESSION_TIMEOUT_SEC:
+                    state["closed"] = True
+                    flow_event.set()
+                    break
                 threshold = ping_interval if active_streams else eff_idle
                 if threshold <= 0:
                     continue
@@ -2030,6 +1681,7 @@ async def _bridge_http1_client_to_h2_upstream(
                     continue
                 if (time.monotonic() - float(state["last_io"])) >= threshold:
                     sent_ping = False
+                    need_ping_drain = False
                     async with h2_lock:
                         if state["closed"] or state["goaway"]:
                             break
@@ -2043,10 +1695,12 @@ async def _bridge_http1_client_to_h2_upstream(
                             out = conn.data_to_send()
                             if out:
                                 upstream_w.write(out)
-                                await upstream_w.drain()
+                                need_ping_drain = True
                             state["last_io"] = time.monotonic()
                             state["pings_without_data"] = int(state["pings_without_data"]) + 1
                             sent_ping = True
+                    if need_ping_drain:
+                        await _drain_upstream_unlocked()
                     if sent_ping:
                         _schedule_h2_keepalive_stats_flush(stats_path, deltas={"pings_sent": 1})
         except Exception:
@@ -2242,6 +1896,17 @@ class H2KeepaliveProxy:
         client_w: asyncio.StreamWriter,
     ) -> None:
         cur_task = asyncio.current_task()
+        if len(self._active_tasks) >= MAX_CONCURRENT_SESSIONS:
+            try:
+                client_w.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                await client_w.drain()
+            except Exception:
+                pass
+            try:
+                client_w.close()
+            except Exception:
+                pass
+            return
         if cur_task is not None:
             self._active_tasks.add(cur_task)
         upstream_w: asyncio.StreamWriter | None = None
@@ -2266,17 +1931,18 @@ class H2KeepaliveProxy:
                 await client_w.drain()
                 return
 
+            # 仅允许白名单 AI 主机的 443 端口通过本地保活网关，拒绝充当无认证通用代理 / SSRF 中继
+            if target_host not in KEEPALIVE_HOSTS or target_port != 443:
+                client_w.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                await client_w.drain()
+                return
+
             now_mono = time.monotonic()
             host_cooldown = self._passthrough_until.get(target_host, 0.0) > now_mono
             ca_blocked = self.require_system_trust and not (
                 self._ca_trusted_cached or await asyncio.to_thread(self.is_ca_trusted)
             )
-            passthrough = (
-                ca_blocked
-                or host_cooldown
-                or target_host not in KEEPALIVE_HOSTS
-                or target_port != 443
-            )
+            passthrough = ca_blocked or host_cooldown
             if not passthrough and target_host in (CLOUDCODE_HOST, "aicode.googleapis.com"):
                 passthrough = await asyncio.to_thread(
                     client_prefers_passthrough,
@@ -2326,12 +1992,15 @@ class H2KeepaliveProxy:
                 return
 
             try:
-                await client_w.start_tls(self.server_ssl)
+                await asyncio.wait_for(
+                    client_w.start_tls(self.server_ssl),
+                    timeout=TLS_HANDSHAKE_TIMEOUT_SEC,
+                )
             except ssl.SSLError as exc:
-                # 若客户端（如未配置 NODE_EXTRA_CA_CERTS 的原生 claude.exe）拒绝本地叶子证书，
+                # 若客户端（如未信任本机 CA 的独立运行态/Node/Electron）拒绝本地叶子证书，
                 # 短期降级该主机为透明 TCP 直通，确保客户端重试立即成功而非锁死。
                 err_text = str(exc).lower()
-                if target_host == ANTHROPIC_API_HOST and any(
+                if target_host in KEEPALIVE_HOSTS and any(
                     tok in err_text for tok in ("unknown ca", "unknown_ca", "certificate unknown", "bad certificate")
                 ):
                     self._passthrough_until[target_host] = time.monotonic() + 300.0
@@ -2342,7 +2011,10 @@ class H2KeepaliveProxy:
             want_h2 = cli_alpn == "h2" or (target_host in H1_TO_H2_HOSTS and _has_hyper_h2())
             up_ssl_ctx = self.client_ssl if want_h2 else self.client_ssl_h1
 
-            await up_w.start_tls(up_ssl_ctx, server_hostname=target_host)
+            await asyncio.wait_for(
+                up_w.start_tls(up_ssl_ctx, server_hostname=target_host),
+                timeout=TLS_HANDSHAKE_TIMEOUT_SEC,
+            )
 
             counted_active_tls = True
             await _update_h2_keepalive_stats_async(self.stats_path, deltas={"active_sessions": 1})
@@ -2358,6 +2030,15 @@ class H2KeepaliveProxy:
                     ping_interval=self.h2_ping_interval,
                     stats_path=self.stats_path,
                 )
+            elif cli_alpn == "h2" and alpn != "h2":
+                # 客户端已协商 H2 但上游回落 HTTP/1.1：绝不能把 H2 二进制帧送进 HTTP/1.1 转发器；
+                # 发送 RFC 9113 GOAWAY(HTTP_1_1_REQUIRED) 提示客户端降级重试。
+                try:
+                    client_w.write(_H2_GOAWAY_HTTP_1_1_REQUIRED)
+                    await client_w.drain()
+                except Exception:
+                    pass
+                return
             elif cli_alpn != "h2" and alpn == "h2" and target_host in H1_TO_H2_HOSTS:
                 await _bridge_http1_client_to_h2_upstream(
                     client_r,
@@ -2400,6 +2081,12 @@ class H2KeepaliveProxy:
                         w.close()
                     except Exception:
                         pass
+            for w in (client_w, upstream_w):
+                if w is not None:
+                    try:
+                        await asyncio.wait_for(w.wait_closed(), timeout=1.0)
+                    except Exception:
+                        pass
             if cur_task is not None:
                 self._active_tasks.discard(cur_task)
 
@@ -2419,6 +2106,7 @@ async def run_h2_keepalive_server(
     install_system_trust: bool = True,
     allow_user_prompt: bool = False,
     require_system_trust: bool = True,
+    stop_event: threading.Event | None = None,
 ) -> None:
     stats_path = h2_keepalive_stats_file(pid_path.parent) if pid_path is not None else None
     proxy = H2KeepaliveProxy(
@@ -2449,7 +2137,17 @@ async def run_h2_keepalive_server(
             pass
     try:
         async with server:
-            await server.serve_forever()
+            if stop_event is None:
+                await server.serve_forever()
+            else:
+                serve_task = asyncio.create_task(server.serve_forever())
+                try:
+                    while not stop_event.is_set() and not serve_task.done():
+                        await asyncio.sleep(0.2)
+                finally:
+                    server.close()
+                    serve_task.cancel()
+                    await asyncio.gather(serve_task, return_exceptions=True)
     finally:
         active = list(proxy._active_tasks)
         for task in active:
@@ -2529,8 +2227,18 @@ def ensure_h2_keepalive_daemon(
         f"listen_port={listen_port_int}, upstream_port={upstream_port_int}, "
         f"pid_path=Path({str(pid_path)!r})))"
     )
+    def _open_private_log(path: Path):
+        if sys.platform != "win32":
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            return os.fdopen(fd, "a", encoding="utf-8")
+        return path.open("a", encoding="utf-8")
+
     try:
-        with log_path.open("a", encoding="utf-8") as log_handle:
+        with _open_private_log(log_path) as log_handle:
             if sys.platform == "win32":
                 creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
                     subprocess, "DETACHED_PROCESS", 0

@@ -6,29 +6,30 @@ import os
 import tarfile
 import tempfile
 from collections import deque
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from .audit import audit_log_file
-from .config import AppPaths, config_file, log_file, runtime_file
+from .config import AppPaths, config_file, log_file, replace_with_retry, runtime_file
 from .process import get_status
 from .redaction import redact_text, redact_value
 
 
 def build_support_bundle(paths: AppPaths, output_path: Path | None = None) -> Path:
     paths.state_dir.mkdir(parents=True, exist_ok=True)
-    created_at = datetime.now(timezone.utc)
+    created_at = datetime.now(UTC)
     bundle_path = output_path or paths.state_dir / f"cproxy-support-{created_at.strftime('%Y%m%dT%H%M%SZ')}.tar.gz"
     bundle_path.parent.mkdir(parents=True, exist_ok=True)
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{bundle_path.name}.", suffix=".tmp", dir=bundle_path.parent)
     tmp_path = Path(tmp_name)
     try:
-        if os.name != "nt":
-            os.fchmod(fd, 0o600)
+        fchmod_fn = getattr(os, "fchmod", None)
+        if os.name != "nt" and callable(fchmod_fn):
+            fchmod_fn(fd, 0o600)
         os.close(fd)
         fd = -1
 
@@ -53,7 +54,7 @@ def build_support_bundle(paths: AppPaths, output_path: Path | None = None) -> Pa
 
         if os.name != "nt":
             os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, bundle_path)
+        replace_with_retry(tmp_path, bundle_path)
     except BaseException:
         if fd >= 0:
             os.close(fd)

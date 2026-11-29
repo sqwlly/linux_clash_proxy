@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import stat
+import sys
 from argparse import Namespace
 from email.message import Message
 from pathlib import Path
@@ -486,7 +487,7 @@ def test_logs_textwidth_feedback_and_names_edge_cases(tmp_path: Path, monkeypatc
     lines = read_recent_lines(log_path, 2)
     assert len(lines) == 2 and lines[1] == "line3"
 
-    # follow_lines 检测 copytruncate 截断与文件轮转
+    # follow_lines 检测 copytruncate 截断与文件轮转（Windows 不允许重命名已打开文件，仅测截断）
     step = 0
 
     def _on_sleep(_sec: float) -> None:
@@ -494,7 +495,7 @@ def test_logs_textwidth_feedback_and_names_edge_cases(tmp_path: Path, monkeypatc
         step += 1
         if step == 1:
             log_path.write_text("truncated-line\n", encoding="utf-8")
-        elif step == 2:
+        elif step == 2 and os.name != "nt":
             log_path.rename(tmp_path / "cproxy.log.1")
             log_path.write_text("rotated-new-line\n", encoding="utf-8")
         else:
@@ -503,7 +504,8 @@ def test_logs_textwidth_feedback_and_names_edge_cases(tmp_path: Path, monkeypatc
     monkeypatch.setattr("cproxy.logs.time.sleep", _on_sleep)
     gen = follow_lines(log_path)
     assert next(gen) == "truncated-line"
-    assert next(gen) == "rotated-new-line"
+    if os.name != "nt":
+        assert next(gen) == "rotated-new-line"
     gen.close()
 
     # textwidth 忽略 Mn/Me/Cf 零宽字符
@@ -555,21 +557,22 @@ def test_completion_fallback_ai_groups_flags_display_names_and_shells(tmp_path: 
 
 
 def test_interactive_cjk_utf8_csi_drain_searching_indicator_and_truncation(monkeypatch):
-    # 多字节 UTF-8 与多字节 CSI 序列（Delete = \x1b[3~）
-    r_fd, w_fd = os.pipe()
-    try:
-        os.write(w_fd, "日".encode("utf-8") + b"\x1b[3~" + b"a")
-        os.close(w_fd)
-        w_fd = -1
-        read_key = _terminal_read_key(r_fd)
-        assert read_key() == "日"
-        assert read_key() == "\x1b[3~"
-        assert read_key() == "a"
-        assert read_key() is None
-    finally:
-        os.close(r_fd)
-        if w_fd != -1:
+    # 多字节 UTF-8 与多字节 CSI 序列（Delete = \x1b[3~）；POSIX 使用 select+pipe，Windows 使用 msvcrt
+    if sys.platform != "win32":
+        r_fd, w_fd = os.pipe()
+        try:
+            os.write(w_fd, "日".encode() + b"\x1b[3~" + b"a")
             os.close(w_fd)
+            w_fd = -1
+            read_key = _terminal_read_key(r_fd)
+            assert read_key() == "日"
+            assert read_key() == "\x1b[3~"
+            assert read_key() == "a"
+            assert read_key() is None
+        finally:
+            os.close(r_fd)
+            if w_fd != -1:
+                os.close(w_fd)
 
     # 搜索模式下空结果时输入 j/k 应进入搜索词（不吞键），且刚按 / 即传 searching=True
     draws: list[tuple[list[str], str, bool]] = []
@@ -897,7 +900,14 @@ def test_cli_speed_watch_tty_and_nontty_render_apply_deferred_and_cjk_headers(tm
 
     # speed --watch 非 TTY 不发 \r，按行输出
     samples = iter([(0, 0), (1024, 2048)])
+    tick_now = [100.0]
+
+    def _fake_monotonic() -> float:
+        tick_now[0] += 0.5
+        return tick_now[0]
+
     monkeypatch.setattr(cli, "fetch_total_traffic", lambda _api: next(samples))
+    monkeypatch.setattr("cproxy.services.speed.time.monotonic", _fake_monotonic)
     sleep_calls = 0
 
     def _fake_sleep(_sec: float) -> None:

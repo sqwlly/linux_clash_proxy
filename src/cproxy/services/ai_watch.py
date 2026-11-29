@@ -10,11 +10,9 @@ from __future__ import annotations
 import json
 import os
 import re
-import signal
-import sys
+import sys as sys
 import threading
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,6 +26,27 @@ from ..config import (
     ai_watch_state_file,
     conn_activity_state_file,
     read_config,
+)
+from .ai_watch_proc import (
+    _STALE_AGY_EXE_RE as _STALE_AGY_EXE_RE,
+)
+from .ai_watch_proc import (
+    STALE_AGY_IDLE_SECONDS as STALE_AGY_IDLE_SECONDS,
+)
+from .ai_watch_proc import (
+    _ancestor_pids as _ancestor_pids,
+)
+from .ai_watch_proc import (
+    _read_ppid_and_uid as _read_ppid_and_uid,
+)
+from .ai_watch_proc import (
+    _unpack_socket_timings as _unpack_socket_timings,
+)
+from .ai_watch_proc import (
+    get_local_proxy_socket_idle_ms as get_local_proxy_socket_idle_ms,
+)
+from .ai_watch_proc import (
+    reap_stale_agy_processes as reap_stale_agy_processes,
 )
 from .diagnostics import (
     DEFAULT_AI_PROBE_TARGETS,
@@ -68,8 +87,6 @@ SWITCH_CIRCUIT_COOLDOWN_SECONDS = 10 * 60
 # agy 自更新会把旧二进制重命名为 `agy.<ns>.old`（或进一步 unlink 成 `(deleted)`）。
 # 闲置超过 30 分钟的 `.old` 进程仍会每 ~15s 轮询 daily-cloudcode-pa.googleapis.com，
 # 抢占同账号流式配额导致活跃会话报 "There was a network issue connecting to the server"。
-STALE_AGY_IDLE_SECONDS = 30 * 60
-_STALE_AGY_EXE_RE = re.compile(r"(?:^|[\\/])agy(?:\.exe)?\.\d+\.old(?:\s+\(deleted\))?$", re.IGNORECASE)
 
 VERDICT_LABELS = {
     PROBE_OK: "ok",
@@ -102,6 +119,7 @@ _SS_LASTRCV_RE = re.compile(r"\blastrcv:(\d+)\b")
 GEMINI_STREAM_HOSTS = frozenset(
     {
         "daily-cloudcode-pa.googleapis.com",
+        "aicode.googleapis.com",
     }
 )
 
@@ -119,73 +137,6 @@ AI_STREAM_HOSTS = frozenset(
         "platform.claude.com",
     }
 )
-
-
-def get_local_proxy_socket_idle_ms(mixed_port: int = 7890) -> dict[str, Any]:
-    """通过 `ss -tnpi` 获取本地代理端口（默认 :7890）各客户端源端口的
-    `(lastsnd_ms, lastrcv_ms, recv_q_bytes, send_q_bytes)` 4-tuple。"""
-    if sys.platform == "win32":
-        return {}
-    import subprocess
-
-    try:
-        proc = subprocess.run(
-            ["ss", "-tnpi", f"( sport = :{int(mixed_port)} )"],
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-            check=False,
-        )
-        if proc.returncode != 0 or not proc.stdout:
-            return {}
-    except Exception:
-        return {}
-
-    idle_map: dict[str, tuple[int, int, int, int]] = {}
-    pending_port: str | None = None
-    pending_queues: tuple[int, int] = (0, 0)
-    for raw_line in proc.stdout.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith("ESTAB"):
-            parts = line.split()
-            pending_port = None
-            pending_queues = (0, 0)
-            if len(parts) >= 5:
-                peer_port = parts[4].rsplit(":", 1)[-1]
-                if peer_port.isdigit():
-                    pending_port = peer_port
-                    try:
-                        pending_queues = (max(0, int(parts[1])), max(0, int(parts[2])))
-                    except ValueError:
-                        pending_queues = (0, 0)
-        elif pending_port is not None:
-            m_snd = _SS_LASTSND_RE.search(line)
-            m_rcv = _SS_LASTRCV_RE.search(line)
-            if m_snd is not None and m_rcv is not None:
-                idle_map[pending_port] = (
-                    int(m_snd.group(1)),
-                    int(m_rcv.group(1)),
-                    pending_queues[0],
-                    pending_queues[1],
-                )
-            pending_port = None
-    return idle_map
-
-
-def _unpack_socket_timings(
-    timings: tuple[int, ...] | None,
-    src_port: str = "",
-) -> tuple[int, int, int, int] | None:
-    _ = src_port
-    if timings is None or len(timings) < 2:
-        return None
-    lastsnd_ms = int(timings[0])
-    lastrcv_ms = int(timings[1])
-    if len(timings) >= 4:
-        return lastsnd_ms, lastrcv_ms, max(0, int(timings[2])), max(0, int(timings[3]))
-    return lastsnd_ms, lastrcv_ms, 0, 0
 
 
 def _resolve_socket_idle_map(
@@ -206,12 +157,14 @@ def _resolve_socket_idle_map(
     return idle_map
 
 
+_MEM_CONN_ACTIVITY_LOCK = threading.Lock()
 _MEM_CONN_ACTIVITY: dict[str, dict[str, float | int | str]] = {}
 
 
 def _load_conn_activity(paths: AppPaths | None) -> dict[str, dict[str, float | int | str]]:
     if paths is None:
-        return dict(_MEM_CONN_ACTIVITY)
+        with _MEM_CONN_ACTIVITY_LOCK:
+            return {k: dict(v) for k, v in _MEM_CONN_ACTIVITY.items()}
     path = conn_activity_state_file(paths)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -223,8 +176,9 @@ def _load_conn_activity(paths: AppPaths | None) -> dict[str, dict[str, float | i
 
 
 def _save_conn_activity(paths: AppPaths | None, data: dict[str, dict[str, float | int | str]]) -> None:
-    _MEM_CONN_ACTIVITY.clear()
-    _MEM_CONN_ACTIVITY.update(data)
+    with _MEM_CONN_ACTIVITY_LOCK:
+        _MEM_CONN_ACTIVITY.clear()
+        _MEM_CONN_ACTIVITY.update(data)
     if paths is None:
         return
     path = conn_activity_state_file(paths)
@@ -730,126 +684,6 @@ def has_any_inflight_ai_connection(paths: AppPaths, api=None) -> bool:
         or has_active_ai_transfer(paths, api, AI_GEMINI_GROUP)
         or has_active_ai_transfer(paths, api, AI_CLAUDE_GROUP)
     )
-
-
-def _read_ppid_and_uid(proc_dir: Path) -> tuple[int | None, int | None]:
-    ppid: int | None = None
-    uid: int | None = None
-    try:
-        text = (proc_dir / "status").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None, None
-    for line in text.splitlines():
-        if line.startswith("PPid:"):
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                ppid = int(parts[1])
-        elif line.startswith("Uid:"):
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                uid = int(parts[1])
-        if ppid is not None and uid is not None:
-            break
-    return ppid, uid
-
-
-def _ancestor_pids(proc_root: Path, start_pid: int | None = None) -> set[int]:
-    pid = os.getpid() if start_pid is None else start_pid
-    ancestors: set[int] = set()
-    while pid and pid > 1 and pid not in ancestors:
-        ancestors.add(pid)
-        ppid, _ = _read_ppid_and_uid(proc_root / str(pid))
-        if ppid is None:
-            break
-        pid = ppid
-    return ancestors
-
-
-def reap_stale_agy_processes(
-    proc_root: Path = Path("/proc"),
-    *,
-    now: float | None = None,
-    idle_seconds: int = STALE_AGY_IDLE_SECONDS,
-    dry_run: bool = False,
-    kill_fn: Callable[[int, int], None] = os.kill,
-    current_uid: int | None = None,
-    self_pid: int | None = None,
-) -> list[int]:
-    """清理已被热更新替换且终端长期闲置的 `agy.<timestamp>.old` 残留进程。
-
-    三重安全保护（防止误杀正在使用的会话）：
-    1. 绝不触碰当前进程及任何祖先进程；
-    2. 若存在非 `statusline` 的活跃子进程（正在跑命令/子任务），跳过；
-    3. 若控制终端（`fd/0`）存在且最近输入时间距今不足 `idle_seconds`（默认 30 分钟），跳过。
-    """
-    if not proc_root.is_dir():
-        return []
-    ts_now = time.time() if now is None else now
-    uid_target = os.getuid() if current_uid is None else current_uid
-    protected = _ancestor_pids(proc_root, start_pid=self_pid)
-
-    children_by_ppid: dict[int, list[tuple[int, str]]] = {}
-    candidates: list[tuple[int, Path]] = []
-
-    try:
-        entries = list(proc_root.iterdir())
-    except OSError:
-        return []
-
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        ppid, uid = _read_ppid_and_uid(entry)
-        try:
-            cmdline = (entry / "cmdline").read_text(encoding="utf-8", errors="replace").replace("\x00", " ").strip()
-        except OSError:
-            cmdline = ""
-        if ppid is not None:
-            children_by_ppid.setdefault(ppid, []).append((pid, cmdline))
-
-        if uid != uid_target:
-            continue
-        try:
-            exe_target = os.readlink(entry / "exe")
-        except OSError:
-            continue
-        if _STALE_AGY_EXE_RE.search(exe_target):
-            candidates.append((pid, entry))
-
-    reaped: list[int] = []
-    for pid, entry in sorted(candidates, key=lambda item: item[0]):
-        if pid in protected:
-            continue
-        active_children = [
-            child_pid
-            for child_pid, child_cmd in children_by_ppid.get(pid, [])
-            if "statusline" not in child_cmd
-        ]
-        if active_children:
-            continue
-        fd0_path = entry / "fd" / "0"
-        try:
-            fd0_target = os.readlink(fd0_path)
-        except OSError:
-            continue
-        if fd0_target == "/dev/null" or fd0_target.startswith(("pipe:", "socket:", "anon_inode:")):
-            continue
-        try:
-            if os.path.realpath(fd0_path) == "/dev/null":
-                continue
-            tty_stat = os.stat(fd0_path)
-        except OSError:
-            continue
-        if tty_stat is None or (ts_now - float(tty_stat.st_atime)) < idle_seconds:
-            continue
-        if not dry_run:
-            try:
-                kill_fn(pid, signal.SIGTERM)
-            except OSError:
-                continue
-        reaped.append(pid)
-    return reaped
 
 
 DEFAULT_CLOUDCODE_URL = "https://daily-cloudcode-pa.googleapis.com"

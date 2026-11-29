@@ -1,5 +1,5 @@
 [Unit]
-Description=Rebalance AI-MANUAL stability order
+Description=Rebalance AI egress stability order (AI-MANUAL, AI-GEMINI, AI-CLAUDE)
 After=network-online.target cproxy.service
 Wants=network-online.target
 
@@ -7,5 +7,6 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/local/bin/cproxy ai-rebalance
 TimeoutStartSec=300s
+UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes

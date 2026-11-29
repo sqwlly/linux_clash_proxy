@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlparse
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import yaml
 
@@ -50,9 +50,11 @@ SUBSCRIPTION_STRIP_KEYS = {
     "external-controller-tls",
     "external-controller-unix",
     "external-controller-pipe",
+    "external-controller-cors",
     "external-ui",
     "external-ui-name",
     "external-ui-url",
+    "tls",
     "secret",
     "secret-file",
     "secret-systemd-credential",
@@ -68,13 +70,19 @@ SUBSCRIPTION_STRIP_KEYS = {
     "notify-webhook",
     "notify-desktop",
     "subscriptions",
+    "verge-mode",
+    "verge-dir",
     "connectivity-test-urls",
     "ip-check-urls",
     "ai-chatgpt-url",
     "ai-openai-api-url",
     "ai-gemini-api-url",
+    "ai-claude-api-url",
     "ai-cloudcode-url",
     "ai-google-geo-url",
+    "ai-gemini-prefer",
+    "ai-manual-prefer",
+    "ai-claude-prefer",
 }
 
 # 本地优先键：本地配置已存在时保留本地值；本地缺失时接受订阅提供的值
@@ -91,9 +99,6 @@ LOCAL_PREFERRED_KEYS = {
     "test-timeout",
     "connectivity-timeout",
     "ai-probe-timeout",
-    "ai-gemini-prefer",
-    "ai-manual-prefer",
-    "ai-claude-prefer",
     "max-ai-multiplier",
     "refresh-groups",
     "profile",
@@ -424,13 +429,42 @@ def _preserve_local_extra_proxies(merged: dict, existing: dict) -> None:
         group["proxies"] = group_members
 
 
-def _direct_opener() -> Any:
+def _is_private_or_loopback_host(host: str) -> bool:
+    import ipaddress
+
+    clean = host.strip().strip("[]").lower().rstrip(".")
+    if not clean or clean in {"localhost", "localhost.localdomain"} or clean.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_unspecified
+
+
+class _SafeSubscriptionRedirectHandler(HTTPRedirectHandler):
+    """限制订阅 HTTP 重定向仅允许 http/https，且禁止公网订阅跳转到本机/内网 SSRF 地址。"""
+
+    def __init__(self, *, allow_local: bool) -> None:
+        super().__init__()
+        self._allow_local = allow_local
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urlparse(newurl)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError(f"错误: 订阅重定向目标协议非法: {redact_text(newurl)}")
+        if not self._allow_local and _is_private_or_loopback_host(parsed.hostname):
+            raise ValueError(f"错误: 拒绝订阅重定向至本机/内网地址: {redact_text(newurl)}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _direct_opener(*, allow_local_redirect: bool = False) -> Any:
     """禁用环境变量代理的 opener。
 
     回退直连时若 shell 里 export 了指向本机代理的 ``http_proxy``/``https_proxy``
     （默认 ``urlopen`` 会自动拾取），请求会绕回可能已死的本机代理，回退形同虚设。
     """
-    return build_opener(ProxyHandler({}))
+    return build_opener(ProxyHandler({}), _SafeSubscriptionRedirectHandler(allow_local=allow_local_redirect))
 
 
 def _download_subscription(paths: AppPaths, url: str, timeout: int) -> tuple[bytes, str | None]:
@@ -450,8 +484,9 @@ def _download_subscription(paths: AppPaths, url: str, timeout: int) -> tuple[byt
         raise ValueError(f"错误: 不支持的订阅地址（仅支持 http/https）: {redact_text(url)}")
     host = parsed.hostname.strip("[]").lower()
     loopback = host in ("127.0.0.1", "localhost", "::1")
+    allow_local_redirect = _is_private_or_loopback_host(host)
     try:
-        port = int((read_config(paths).get("mixed-port") or 7890))
+        port = int(read_config(paths).get("mixed-port") or 7890)
     except Exception:
         port = 7890
     proxy_url = f"http://127.0.0.1:{port}"
@@ -460,7 +495,7 @@ def _download_subscription(paths: AppPaths, url: str, timeout: int) -> tuple[byt
         return Request(url, headers={"User-Agent": f"cproxy/{__version__}"})
 
     def _direct_attempt() -> tuple[bytes, str | None]:
-        with _direct_opener().open(_make_request(), timeout=timeout) as response:
+        with _direct_opener(allow_local_redirect=allow_local_redirect).open(_make_request(), timeout=timeout) as response:
             return _read_subscription_response(response)
 
     if loopback:
@@ -468,7 +503,10 @@ def _download_subscription(paths: AppPaths, url: str, timeout: int) -> tuple[byt
         return _direct_attempt()
 
     try:
-        opener = build_opener(ProxyHandler({"http": proxy_url, "https": proxy_url}))
+        opener = build_opener(
+            ProxyHandler({"http": proxy_url, "https": proxy_url}),
+            _SafeSubscriptionRedirectHandler(allow_local=allow_local_redirect),
+        )
         with opener.open(_make_request(), timeout=timeout) as response:
             return _read_subscription_response(response)
     except HTTPError as proxied_http_exc:
@@ -496,7 +534,7 @@ def _download_subscription(paths: AppPaths, url: str, timeout: int) -> tuple[byt
             last_exc = direct_exc
     raise RuntimeError(
         f"订阅经本机代理({proxy_url})与直连均失败"
-        f"（重试 {SUBSCRIPTION_DIRECT_ATTEMPTS} 次）: {last_exc}"
+        f"（重试 {SUBSCRIPTION_DIRECT_ATTEMPTS} 次）: {redact_text(str(last_exc))}"
     ) from last_exc
 
 
@@ -511,10 +549,17 @@ def _read_subscription_response(response: Any) -> tuple[bytes, str | None]:
 
 
 def _prune_stale_ai_state(paths: AppPaths, merged: dict) -> None:
-    """订阅更新后清理 ai-manual-order.json / ai-gemini-order.json / ai-watch.json 中已不存在的旧节点名。"""
+    """订阅更新后在建议文件锁下清理 ai-*-order.json / ai-watch.json 中已不存在的旧节点名。"""
     import json
 
-    from ..config import ai_gemini_order_file, ai_manual_order_file, ai_watch_state_file
+    from ..config import (
+        advisory_file_lock,
+        ai_claude_order_file,
+        ai_gemini_order_file,
+        ai_manual_order_file,
+        ai_watch_state_file,
+    )
+    from .probe import update_ai_watch_state
 
     valid_names = {
         str(proxy["name"])
@@ -523,44 +568,45 @@ def _prune_stale_ai_state(paths: AppPaths, merged: dict) -> None:
     }
     if not valid_names:
         return
-    for order_fn in (ai_manual_order_file, ai_gemini_order_file):
+    for order_fn in (ai_manual_order_file, ai_gemini_order_file, ai_claude_order_file):
         order_path = order_fn(paths)
         if not order_path.exists():
             continue
         try:
-            items = json.loads(order_path.read_text(encoding="utf-8"))
-            if isinstance(items, list):
-                filtered = [str(item) for item in items if item and str(item) in valid_names]
-                if filtered != items:
-                    atomic_write_text(order_path, json.dumps(filtered, ensure_ascii=False), mode=0o600)
-        except (OSError, ValueError):
+            with advisory_file_lock(order_path.with_name(f"{order_path.name}.lock")):
+                items = json.loads(order_path.read_text(encoding="utf-8"))
+                if isinstance(items, list):
+                    filtered = [str(item) for item in items if item and str(item) in valid_names]
+                    if filtered != items:
+                        atomic_write_text(order_path, json.dumps(filtered, ensure_ascii=False), mode=0o600)
+        except (OSError, ValueError, TimeoutError):
             pass
 
     watch_path = ai_watch_state_file(paths)
     if watch_path.exists():
+        def _prune_watch(state: dict[str, Any]) -> bool:
+            changed = False
+            for gs in state.values():
+                if not isinstance(gs, dict):
+                    continue
+                if gs.get("last_active") and str(gs["last_active"]) not in valid_names:
+                    gs["last_active"] = None
+                    changed = True
+                if gs.get("fail_node") and str(gs["fail_node"]) not in valid_names:
+                    gs["fail_node"] = None
+                    gs["fail_count"] = 0
+                    changed = True
+                cooldown = gs.get("cooldown")
+                if isinstance(cooldown, dict):
+                    stale_keys = [k for k in cooldown if str(k) not in valid_names]
+                    for k in stale_keys:
+                        cooldown.pop(k, None)
+                        changed = True
+            return changed
+
         try:
-            state = json.loads(watch_path.read_text(encoding="utf-8"))
-            if isinstance(state, dict):
-                changed = False
-                for gs in state.values():
-                    if not isinstance(gs, dict):
-                        continue
-                    if gs.get("last_active") and str(gs["last_active"]) not in valid_names:
-                        gs["last_active"] = None
-                        changed = True
-                    if gs.get("fail_node") and str(gs["fail_node"]) not in valid_names:
-                        gs["fail_node"] = None
-                        gs["fail_count"] = 0
-                        changed = True
-                    cooldown = gs.get("cooldown")
-                    if isinstance(cooldown, dict):
-                        stale_keys = [k for k in cooldown if str(k) not in valid_names]
-                        for k in stale_keys:
-                            cooldown.pop(k, None)
-                            changed = True
-                if changed:
-                    atomic_write_text(watch_path, json.dumps(state, ensure_ascii=False), mode=0o600)
-        except (OSError, ValueError):
+            update_ai_watch_state(paths, _prune_watch)
+        except (OSError, ValueError, TimeoutError):
             pass
 
 
@@ -1107,9 +1153,9 @@ class RefreshService:
             try:
                 self.query.api.get_groups()
                 return
-            except APIUnavailableError:
+            except APIUnavailableError as exc:
                 if time.monotonic() >= deadline:
-                    raise RuntimeError("错误: 代理重启后 Mihomo API 在预期时间内未就绪")
+                    raise RuntimeError("错误: 代理重启后 Mihomo API 在预期时间内未就绪") from exc
                 time.sleep(API_READY_INTERVAL)
 
     def _probe_and_switch(self, group_name: str) -> GroupSwitchResult:

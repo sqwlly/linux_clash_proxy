@@ -3,6 +3,7 @@ from __future__ import annotations
 from argparse import REMAINDER, ArgumentParser
 from collections.abc import Callable
 
+from .ai_registry import should_prefer_non_iepl
 from .cli_args import CliArgumentParser, CliHelpFormatter
 from .names import normalize_name as normalize_name  # 再导出：既有 import 路径保持可用
 from .services.probe import ProbeReport, format_delay, probe_rank_key, stable_score
@@ -18,7 +19,7 @@ def build_probe_output(
     raw: bool,
     section_title: Callable[[str], str] = str,
 ) -> tuple[list[str], int]:
-    prefer_non_iepl = report.group in ("AI-GEMINI", "AI-MANUAL") or report.profile in ("gemini", "codex")
+    prefer_non_iepl = should_prefer_non_iepl(report.group, report.profile)
     if raw:
         lines = [
             f"GROUP\t{report.group}",
@@ -85,7 +86,7 @@ def build_probe_output(
 
 
 def _probe_table_lines(report: ProbeReport) -> list[str]:
-    prefer_non_iepl = report.group in ("AI-GEMINI", "AI-MANUAL") or report.profile in ("gemini", "codex")
+    prefer_non_iepl = should_prefer_non_iepl(report.group, report.profile)
     headers = ("节点", "成功", "失败", "平均", "最大", "最小", "score")
     rows = [
         (
@@ -152,9 +153,9 @@ _COMMAND_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("probe-stable-node", "多轮探测并推荐更稳定的节点"),
             ("shadow-probe", "只探测并记录历史，不切换"),
             ("shadow-history", "查看最近稳定探测历史"),
-            ("ai-rebalance", "按实测稳定度重排 AI-MANUAL 出口并热重载"),
+            ("ai-rebalance", "按实测稳定度重排 AI 出口（通用/Gemini/Claude）并热重载"),
             ("ai-watch", "看护 AI 出口：语义探测失败即自动切换"),
-            ("h2-keepalive", "启动本地 Cloud Code HTTP/2 PING 保活网关"),
+            ("h2-keepalive", "启动本地 AI（Cloud Code / Codex / Claude）H2/WS PING 保活网关"),
             ("guard", "先选稳定 AI 出口，再按需注入代理执行命令"),
             ("ai-connections", "查看 AI/GitHub 相关活动连接"),
             ("incident", "输出 AI 出口故障排查报告"),
@@ -444,7 +445,7 @@ def build_root_parser() -> ArgumentParser:
     shadow_probe_parser.add_argument(
         "profile", nargs="?", default="codex", choices=PROFILE_CHOICES, help="AI 场景（默认 codex）"
     )
-    shadow_probe_parser.add_argument("--group", default="AI-MANUAL", help="代理组名（默认 AI-MANUAL）")
+    shadow_probe_parser.add_argument("--group", default=None, help="代理组名（默认按场景自动选择）")
     shadow_probe_parser.add_argument("--strategy", choices=STRATEGY_CHOICES, help="稳定性策略")
     shadow_probe_parser.add_argument("--url", help="探测目标 URL（默认取场景预设）")
     shadow_probe_parser.add_argument("--rounds", type=int, help="探测轮数（默认取场景预设）")
@@ -466,7 +467,12 @@ def build_root_parser() -> ArgumentParser:
 
     keepalive_parser = _add_command(subparsers, "h2-keepalive", raw=True)
     keepalive_parser.add_argument("--port", type=int, default=7895, help="监听端口（默认 7895）")
-    keepalive_parser.add_argument("--upstream-port", type=int, default=7890, help="上游 mihomo 端口（默认 7890）")
+    keepalive_parser.add_argument(
+        "--upstream-port",
+        type=int,
+        default=None,
+        help="上游 mihomo 端口（默认读取 config.yaml 的 mixed-port 或 7890）",
+    )
     keepalive_parser.add_argument("--daemon", action="store_true", help="以后台守护进程方式启动")
 
     guard_parser = _add_command(subparsers, "guard")
@@ -486,7 +492,7 @@ def build_root_parser() -> ArgumentParser:
     ai_use_parser.add_argument(
         "profile", nargs="?", default="codex", choices=PROFILE_CHOICES, help="AI 场景（默认 codex）"
     )
-    ai_use_parser.add_argument("--group", default="AI-MANUAL", help="代理组名（默认 AI-MANUAL）")
+    ai_use_parser.add_argument("--group", default=None, help="代理组名（默认按场景自动选择）")
 
     speed_parser = _add_command(subparsers, "speed", raw=True)
     speed_parser.add_argument("--watch", action="store_true", help="持续刷新（Ctrl-C 退出）")
@@ -541,7 +547,7 @@ def build_root_parser() -> ArgumentParser:
         "--format",
         choices=PROMPT_FORMAT_CHOICES,
         default="compact",
-        help="输出样式：compact（默认）、full（同时展示通用与 Gemini）、tmux（带 tmux 颜色码）",
+        help="输出样式：compact（默认）、full（展示通用 / Gemini / Claude）、tmux（带 tmux 颜色码）",
     )
 
     rule_parser = _add_command(subparsers, "rule", raw=True, json_output=True)
@@ -553,7 +559,11 @@ def build_root_parser() -> ArgumentParser:
         help="规则动作：list（列出规则）、add（添加置顶规则）、remove（移除规则）",
     )
     rule_parser.add_argument("target", nargs="?", help="域名/URL/IP/进程名，或完整规则串，或要移除的序号")
-    rule_parser.add_argument("policy", nargs="?", help="目标策略或简写（如 ai、gemini、direct、reject、default，默认 ai）")
+    rule_parser.add_argument(
+        "policy",
+        nargs="?",
+        help="目标策略或简写（如 ai、gemini、claude、direct、reject、default，默认 ai）",
+    )
     rule_parser.add_argument("--type", choices=RULE_TYPE_CHOICES, dest="rule_type", help="显式指定匹配类型（默认自动推断）")
     rule_parser.add_argument("--comment", default="", help="规则备注说明")
     rule_parser.add_argument("--all", action="store_true", dest="clear_all", help="与 remove 一起使用：清空全部自定义规则")
@@ -563,7 +573,7 @@ def build_root_parser() -> ArgumentParser:
     flush_parser.add_argument(
         "target",
         nargs="?",
-        help="要断开的目标：ai、gemini、all、域名或进程名（省略则默认只清理分裂旧连接）",
+        help="要断开的目标：ai、gemini、claude、all、域名或进程名（省略则默认只清理分裂旧连接）",
     )
     flush_parser.add_argument("--stale", action="store_true", help="仅断开滞留在非当前出口节点上的分裂旧连接")
 

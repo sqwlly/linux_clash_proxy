@@ -4,10 +4,10 @@
 
 | 领域 | Direct Evidence | 当前结论 | 企业缺口 |
 |---|---|---|---|
-| Controller 地址 | `APIBackend.controller_url()` 默认 `external-controller` 为 `127.0.0.1:9090` | 默认本机 loopback | 未强制拒绝 `0.0.0.0` 或非 loopback 生产配置 |
+| Controller 地址 | `APIBackend.controller_url()` 默认 `external-controller` 为 `127.0.0.1:9090`；`security-check` 独立校验 `external-controller` 与 `external-controller-tls` 是否为回环地址并拦截通配绑定/`allow-lan` | 默认本机 loopback 且 `security-check` 已对非 loopback 报错（返回码 1） | 生产环境需在启动前将 `security-check --strict` 纳入准入检查 |
 | Controller secret | `APIBackend.api_secret()` 按 `secret-systemd-credential`、`secret-file`、`secret-keyring-service`、`secret` 顺序读取，请求时写 `Authorization: Bearer ...` | 支持 systemd credential/file/keyring/YAML 回退 | YAML secret 仅作为兼容回退 |
-| Controller TLS | `APIBackend.controller_url()` 优先使用 `external-controller-tls` 并默认 `https://` | TLS controller 已有入口 | 仍需真实 TLS controller 集成测试 |
-| Unix socket | `APIBackend.controller_url()` 遇到 `external-controller-unix` 直接拒绝 | 避免使用不会校验 secret 的控制面 | 如果未来支持，必须单独 ADR |
+| Controller TLS | `APIBackend.controller_url()` 优先使用 `external-controller-tls` 并默认生成 `https://` | TLS controller 已有入口 | 仍需真实 TLS controller 集成测试 |
+| Unix socket / Named pipe | `APIBackend.controller_url()` 遇到 `external-controller-unix` 或 `external-controller-pipe` 直接 fail-closed 拒绝 | 避免使用不会校验 secret 的控制面 | 如果未来支持，必须单独 ADR |
 | TUI 权限 | `default_paths()` 使用 XDG 用户目录；`systemd-user/cproxy.service` 使用 `/usr/local/bin/cproxy`（硬编码绝对路径） | TUI 可以用户级运行 | 仍需文档禁止用 root 长期运行 TUI |
 | 进程所有权 | `ProcessBackend` 校验 `cproxy-process.json`、PID、program、runtime 后才 stop | stale pidfile 不应误杀外部进程 | 需要继续保留 `test_stop_does_not_kill_unowned_process_from_stale_pidfile` |
 | 日志 | `LogsScreen` tail `cproxy.log`；安装脚本可写 logrotate 配置 | 本地日志可查看和轮转 | 生产仍需配置日志保留周期 |

@@ -80,8 +80,9 @@ def test_shorten_path_keeps_home_relative_when_it_fits():
     from cproxy.cli_render import _shorten_path
 
     long_codex_path = _long_codex_path()
+    expected_rel = f"~{os.sep}{CODEX_RELATIVE_PATH.replace('/', os.sep)}"
     assert _shorten_path("/usr/bin/curl", 46) == "/usr/bin/curl"
-    assert _shorten_path(long_codex_path, 200) == f"~/{CODEX_RELATIVE_PATH}"
+    assert _shorten_path(long_codex_path, 200) == expected_rel
 
 
 def test_shorten_path_compresses_long_path_keeping_identifying_tail():
@@ -92,8 +93,8 @@ def test_shorten_path_compresses_long_path_keeping_identifying_tail():
     for noise in ("node_modules", "vendor", "x86_64", "versions"):
         assert noise not in shortened
     # 保留最能区分进程的尾段
-    assert shortened.startswith("…/")
-    assert shortened.endswith("/codex")
+    assert shortened.startswith(f"…{os.sep}")
+    assert shortened.endswith(f"{os.sep}codex")
     assert "@openai" in shortened
     assert len(shortened) <= 46
 
@@ -166,7 +167,7 @@ def test_process_display_label_is_full_path_without_width():
     long_codex_path = _long_codex_path()
     # 不传 width 时维持“完整路径 + 剥离 (deleted)”的既有语义
     assert _process_display_label(f"{long_codex_path} (deleted)") == long_codex_path
-    assert _process_display_label(f"{long_codex_path} (deleted)", width=46).endswith("/codex")
+    assert _process_display_label(f"{long_codex_path} (deleted)", width=46).endswith(f"{os.sep}codex")
 
 
 # ------------------------------------------------------------------ 单元：格式化
@@ -399,7 +400,7 @@ def test_status_splits_process_traffic_by_chain(tmp_path: Path):
     assert "0 B" in out
     # 超长路径被压缩后展示
     assert long_codex_path not in out
-    assert "…/@openai/codex-linux-x64/codex" in out
+    assert f"…{os.sep}@openai{os.sep}codex-linux-x64{os.sep}codex" in out
 
 
 def test_status_no_process_hides_process_table(tmp_path: Path):
@@ -455,5 +456,5 @@ def test_status_default_process_top_matches_cli_contract(tmp_path: Path):
 def test_status_paths_are_home_relative(tmp_path: Path):
     _write_config(tmp_path)
     result = _run_status(tmp_path)
-    assert "~/." in result.stdout
+    assert f"~{os.sep}." in result.stdout
     assert str(tmp_path) not in result.stdout

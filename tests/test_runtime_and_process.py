@@ -888,12 +888,14 @@ rules:
     assert "DOMAIN-SUFFIX,goog,AI-GEMINI" in rules
     assert "DOMAIN-SUFFIX,appspot.com,AI-GEMINI" in rules
     assert "PROCESS-NAME,agy,AI-MANUAL" in rules
-    assert rules.index("DOMAIN-SUFFIX,google.com,AI-GEMINI") < rules.index("PROCESS-NAME,agy,AI-MANUAL")
+    assert rules.index("DOMAIN-SUFFIX,google.com,AI-GEMINI") < rules.index("DOMAIN-SUFFIX,anthropic.com,AI-CLAUDE")
     idx_pytorch = rules.index("DOMAIN-SUFFIX,pytorch.org,DIRECT")
     assert "DOMAIN-SUFFIX,npmjs.org,DIRECT" in rules
-    assert idx_ai < idx_pytorch < idx_match
+    assert rules.index("DOMAIN-SUFFIX,anthropic.com,AI-CLAUDE") < idx_pytorch < rules.index("PROCESS-NAME,agy,AI-MANUAL")
+    assert idx_pytorch < idx_match
+    assert rules.index("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve") < rules.index("PROCESS-NAME,agy,AI-MANUAL")
     idx_subscription = rules.index("DOMAIN-SUFFIX,example.com,SSRDOG")
-    assert idx_ai < idx_pytorch < idx_subscription
+    assert idx_pytorch < idx_ai < idx_subscription
 
 
 def test_probe_history_trims_to_max_lines(tmp_path: Path, monkeypatch):

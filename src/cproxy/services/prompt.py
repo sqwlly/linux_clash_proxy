@@ -10,10 +10,11 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from ..ai_registry import AI_CLAUDE_GROUP, AI_GEMINI_GROUP, AI_MANUAL_GROUP
 from ..backend.api import APIBackend
 from ..backend.models import ProxyGroup
 from ..backend.process import ProcessBackend
-from ..backend.runtime import AI_GEMINI_GROUP, AI_MANUAL_GROUP, resolve_ai_leaf
+from ..backend.runtime import resolve_ai_leaf
 from ..config import AppPaths, load_yaml_file, runtime_file
 from .node_tags import parse_node_tag
 
@@ -27,6 +28,7 @@ class PromptSnapshot:
     proxy_env_active: bool
     ai_node: str = "-"
     gemini_node: str = "-"
+    claude_node: str = "-"
 
     @property
     def ai_compact(self) -> str:
@@ -39,6 +41,12 @@ class PromptSnapshot:
         if not self.gemini_node or self.gemini_node == "-":
             return "-"
         return parse_node_tag(self.gemini_node).compact_label
+
+    @property
+    def claude_compact(self) -> str:
+        if not self.claude_node or self.claude_node == "-":
+            return "-"
+        return parse_node_tag(self.claude_node).compact_label
 
 
 def _is_proxy_env_active() -> bool:
@@ -99,11 +107,13 @@ def collect_prompt_snapshot(paths: AppPaths) -> PromptSnapshot:
 
     ai_node = resolve_ai_leaf(groups, AI_MANUAL_GROUP) if AI_MANUAL_GROUP in groups else "-"
     gemini_node = resolve_ai_leaf(groups, AI_GEMINI_GROUP) if AI_GEMINI_GROUP in groups else "-"
+    claude_node = resolve_ai_leaf(groups, AI_CLAUDE_GROUP) if AI_CLAUDE_GROUP in groups else "-"
     return PromptSnapshot(
         running=True,
         proxy_env_active=env_active,
         ai_node=ai_node or "-",
         gemini_node=gemini_node or "-",
+        claude_node=claude_node or "-",
     )
 
 
@@ -111,7 +121,7 @@ def format_prompt(snapshot: PromptSnapshot, fmt: str = "compact", *, raw: bool =
     if raw:
         state = "RUNNING" if snapshot.running else "STOPPED"
         env_flag = "ENV" if snapshot.proxy_env_active else "NOENV"
-        return f"{state}\t{env_flag}\t{snapshot.ai_compact}\t{snapshot.gemini_compact}"
+        return f"{state}\t{env_flag}\t{snapshot.ai_compact}\t{snapshot.gemini_compact}\t{snapshot.claude_compact}"
 
     env_mark = "⚡" if snapshot.proxy_env_active else ""
     if not snapshot.running:
@@ -121,10 +131,14 @@ def format_prompt(snapshot: PromptSnapshot, fmt: str = "compact", *, raw: bool =
 
     ai_label = snapshot.ai_compact
     gem_label = snapshot.gemini_compact
+    claude_label = snapshot.claude_compact
     if fmt == "full":
+        parts = [f"AI:{ai_label}"]
         if gem_label != "-" and gem_label != ai_label:
-            return f"[🌐{env_mark} AI:{ai_label} · Gem:{gem_label}]"
-        return f"[🌐{env_mark} AI:{ai_label}]"
+            parts.append(f"Gem:{gem_label}")
+        if claude_label != "-" and claude_label != ai_label:
+            parts.append(f"Cld:{claude_label}")
+        return f"[🌐{env_mark} {' · '.join(parts)}]"
     if fmt == "tmux":
         safe_ai = ai_label.replace("#", "##")
         return f"#[fg=green]🌐{env_mark} {safe_ai}#[default]"

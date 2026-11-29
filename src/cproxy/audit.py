@@ -4,7 +4,7 @@ import json
 import os
 import shutil
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +26,7 @@ def write_audit_event(
     paths.state_dir.mkdir(parents=True, exist_ok=True)
     event = redact_value(
         {
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "ts": datetime.now(UTC).isoformat(),
             "action": action,
             "target": target,
             "result": result,
@@ -38,7 +38,9 @@ def write_audit_event(
     if os.name != "nt":
         fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
-            os.fchmod(fd, 0o600)
+            fchmod_fn = getattr(os, "fchmod", None)
+            if callable(fchmod_fn):
+                fchmod_fn(fd, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fd = -1
                 fh.write(line)
@@ -63,8 +65,6 @@ def _journald_enabled(paths: AppPaths) -> bool:
 
 
 def _write_journald_event(event: dict[str, Any]) -> None:
-    if os.name == "nt":
-        return
     systemd_cat = shutil.which("systemd-cat")
     if not systemd_cat:
         return

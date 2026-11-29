@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import os
 import socket
 import stat
 import sys
-import tempfile
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -168,11 +166,6 @@ class TunService:
 
     @staticmethod
     def _write_config(path: Path, content: bytes) -> None:
-        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        temporary = Path(name)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(content)
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        from ..config import atomic_write_bytes
+
+        atomic_write_bytes(path, content, mode=0o600)

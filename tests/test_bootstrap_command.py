@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT_DIR = Path(__file__).resolve().parents[1]
 SRC_DIR = ROOT_DIR / "src"
 
@@ -24,6 +26,7 @@ def _run(env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX #!/bin/bash fake-mihomo.sh")
 def test_bootstrap_auto_migrates_legacy_and_starts_process(tmp_path: Path, request):
     fake_bin = tmp_path / "fake-mihomo.sh"
     fake_bin.write_text(

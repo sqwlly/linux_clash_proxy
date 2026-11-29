@@ -5,6 +5,7 @@ import os
 import re
 import threading
 from dataclasses import dataclass
+from datetime import UTC
 from pathlib import Path
 
 import yaml
@@ -465,48 +466,51 @@ def _collect_ai_region_nodes(
     return {code: _prefer_non_iepl_nodes(names, proxy_by_name) for code, names in buckets.items()}
 
 
-def _collect_gemini_nodes(
+def _collect_non_iepl_ai_nodes(
     proxies: list | None,
     group_map: dict[str, dict],
     extra_names: list[str],
+    region_order: tuple[str, ...],
     prefer: list | None = None,
 ) -> list[str]:
-    """收集 Gemini 专用出口：优先台/韩/欧/巴东等实测可用地区，1X/ws/grpc 排 IEPL/裸vision 前。
-
-    prefer（config.yaml 的 ai-gemini-prefer）按给定顺序把已入选的节点提到最前，
-    用于把实测更稳的节点钉成 fallback 默认出口；未入选（改名/不在优选地区）
-    的名字静默忽略，不绕过地区筛选。
-    """
+    """按指定地区优先级收集主订阅 AI 节点，1X/ws/grpc 排在 IEPL/裸 vision 之前并叠加用户偏好。"""
     extra_set = set(extra_names)
     proxy_by_name = _proxy_map(proxies)
-    buckets: dict[str, list[str]] = {code: [] for code in AI_GEMINI_REGION_ORDER}
+    buckets: dict[str, list[str]] = {code: [] for code in region_order}
     seen: set[str] = set()
 
-    def add(code: str, name: str) -> None:
+    for proxy in proxies or []:
+        if not isinstance(proxy, dict) or not proxy.get("name"):
+            continue
+        name = str(proxy["name"])
+        code = match_region(name)
         if (
             code not in buckets
-            or not name
             or name in seen
             or is_panel_info_node(name)
             or name in extra_set
             or _is_extra_node(name, extra_names)
             or name in group_map
         ):
-            return
+            continue
         seen.add(name)
         buckets[code].append(name)
 
-    for proxy in proxies or []:
-        if not isinstance(proxy, dict) or not proxy.get("name"):
-            continue
-        name = str(proxy["name"])
-        add(match_region(name), name)
-
     ordered: list[str] = []
-    for code in AI_GEMINI_REGION_ORDER:
+    for code in region_order:
         ordered.extend(_prefer_non_iepl_nodes(buckets[code], proxy_by_name))
     ordered = _prefer_non_iepl_nodes(ordered, proxy_by_name)
     return apply_prefer_order(ordered, prefer)
+
+
+def _collect_gemini_nodes(
+    proxies: list | None,
+    group_map: dict[str, dict],
+    extra_names: list[str],
+    prefer: list | None = None,
+) -> list[str]:
+    """收集 Gemini 专用出口：优先台/韩/欧/巴东等实测可用地区，1X/ws/grpc 排 IEPL/裸vision 前。"""
+    return _collect_non_iepl_ai_nodes(proxies, group_map, extra_names, AI_GEMINI_REGION_ORDER, prefer)
 
 
 def _collect_claude_nodes(
@@ -516,36 +520,7 @@ def _collect_claude_nodes(
     prefer: list | None = None,
 ) -> list[str]:
     """收集 Claude / Anthropic 专用出口：优先美/日/新/欧/台/韩合规地区，严格排除香港，1X/ws/grpc 排 IEPL/裸vision 前。"""
-    extra_set = set(extra_names)
-    proxy_by_name = _proxy_map(proxies)
-    buckets: dict[str, list[str]] = {code: [] for code in AI_CLAUDE_REGION_ORDER}
-    seen: set[str] = set()
-
-    def add(code: str, name: str) -> None:
-        if (
-            code not in buckets
-            or not name
-            or name in seen
-            or is_panel_info_node(name)
-            or name in extra_set
-            or _is_extra_node(name, extra_names)
-            or name in group_map
-        ):
-            return
-        seen.add(name)
-        buckets[code].append(name)
-
-    for proxy in proxies or []:
-        if not isinstance(proxy, dict) or not proxy.get("name"):
-            continue
-        name = str(proxy["name"])
-        add(match_region(name), name)
-
-    ordered: list[str] = []
-    for code in AI_CLAUDE_REGION_ORDER:
-        ordered.extend(_prefer_non_iepl_nodes(buckets[code], proxy_by_name))
-    ordered = _prefer_non_iepl_nodes(ordered, proxy_by_name)
-    return apply_prefer_order(ordered, prefer)
+    return _collect_non_iepl_ai_nodes(proxies, group_map, extra_names, AI_CLAUDE_REGION_ORDER, prefer)
 
 
 def _collect_extra_ai_nodes(
@@ -938,7 +913,7 @@ def _ws_cdn_ip_log_penalties(
     - `total_errors`: 日志尾部（512KB）内该 IP 累计拨号错误次数；
     - `active_ips`: 当前 `runtime.yaml` 中已钉选在用的 IP 集合。
     """
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     recent_errors: dict[str, int] = {ip: 0 for ip in ips}
     total_errors: dict[str, int] = {ip: 0 for ip in ips}
@@ -973,7 +948,7 @@ def _ws_cdn_ip_log_penalties(
             if size > 8388608:
                 fh.seek(size - 8388608)
             tail_text = fh.read().decode("utf-8", errors="ignore")
-        now_ts = datetime.now(timezone.utc).timestamp()
+        now_ts = datetime.now(UTC).timestamp()
         for line in tail_text.splitlines():
             if "connect error:" not in line and "i/o timeout" not in line:
                 continue
@@ -1194,7 +1169,7 @@ def is_only_ai_group_order_change(old_text: str, new_text: str) -> bool:
     new_groups = new_cfg.get("proxy-groups")
     if not isinstance(old_groups, list) or not isinstance(new_groups, list) or len(old_groups) != len(new_groups):
         return False
-    for og, ng in zip(old_groups, new_groups):
+    for og, ng in zip(old_groups, new_groups, strict=True):
         if not isinstance(og, dict) or not isinstance(ng, dict):
             return False
         if og == ng:
@@ -1767,6 +1742,29 @@ class RuntimeBackend:
             "AND,((DOMAIN,api.anthropic.com),(NETWORK,TCP),"
             f"(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN)))),{AI_CLAUDE_KEEPALIVE_GROUP}"
         )
+        # 大流量开发下载源、国产大模型 API 与本机/局域网直连：必须排在 PROCESS-NAME,agy/codex 之前，
+        # 避免 TUN/透明代理下 agy/codex 访问国产模型、PyPI/npm 或局域网 MCP 被误劫持进 AI-MANUAL
+        bulk_download_direct = [
+            "DOMAIN-SUFFIX,pytorch.org,DIRECT",
+            "DOMAIN-SUFFIX,pypi.org,DIRECT",
+            "DOMAIN-SUFFIX,pythonhosted.org,DIRECT",
+            "DOMAIN-SUFFIX,npmjs.org,DIRECT",
+            "DOMAIN-SUFFIX,npmmirror.com,DIRECT",
+            "DOMAIN-SUFFIX,moonshot.cn,DIRECT",
+            "DOMAIN-SUFFIX,minimaxi.com,DIRECT",
+            "DOMAIN-SUFFIX,minimax.io,DIRECT",
+            "DOMAIN-SUFFIX,deepseek.com,DIRECT",
+            "DOMAIN-SUFFIX,dashscope.aliyuncs.com,DIRECT",
+        ]
+        lan_direct_rules = [
+            "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+            "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR6,::1/128,DIRECT,no-resolve",
+            "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+            "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+        ]
         ai_rules = [
             # Google / Gemini / Antigravity —— 必须排在 PROCESS-NAME,agy 之前，
             # 否则 agy 全部出站被 AI-MANUAL（美日新）吃掉，Gemini 仍 400。
@@ -1786,7 +1784,16 @@ class RuntimeBackend:
             f"DOMAIN-KEYWORD,antigravity,{AI_GEMINI_GROUP}",
             f"DOMAIN-KEYWORD,gemini,{AI_GEMINI_GROUP}",
             f"DOMAIN-SUFFIX,goog,{AI_GEMINI_GROUP}",
+            # Anthropic / Claude Code —— 必须排在 PROCESS-NAME,agy/codex 之前，
+            # 避免 agy/codex 访问 Anthropic/Claude 时被进程规则抢占到 AI-MANUAL
+            *([claude_keepalive_rule] if h2_keepalive_active else []),
+            f"DOMAIN-SUFFIX,anthropic.com,{AI_CLAUDE_GROUP}",
+            f"DOMAIN-SUFFIX,claude.ai,{AI_CLAUDE_GROUP}",
+            f"DOMAIN-SUFFIX,claude.com,{AI_CLAUDE_GROUP}",
+            f"DOMAIN-SUFFIX,claudeusercontent.com,{AI_CLAUDE_GROUP}",
             *([codex_keepalive_rule] if h2_keepalive_active else []),
+            *bulk_download_direct,
+            *lan_direct_rules,
             # agy / codex / ChatGPT 非专属域名出站仍走通用 AI 出口；
             # 热更新后旧会话的二进制名变成 agy.<timestamp>.old，用正则一并兜底
             f"PROCESS-NAME,agy,{AI_MANUAL_GROUP}",
@@ -1817,12 +1824,6 @@ class RuntimeBackend:
             f"DOMAIN,chat.openai.com.cdn.cloudflare.net,{AI_MANUAL_GROUP}",
             f"DOMAIN-SUFFIX,sora.com,{AI_MANUAL_GROUP}",
             f"DOMAIN,cdn.auth0.com,{AI_MANUAL_GROUP}",
-            # Anthropic / Claude Code（独立 AI-CLAUDE 出口，含 platform.claude.com / claude.com OAuth 域名统一出口防风控）
-            *([claude_keepalive_rule] if h2_keepalive_active else []),
-            f"DOMAIN-SUFFIX,anthropic.com,{AI_CLAUDE_GROUP}",
-            f"DOMAIN-SUFFIX,claude.ai,{AI_CLAUDE_GROUP}",
-            f"DOMAIN-SUFFIX,claude.com,{AI_CLAUDE_GROUP}",
-            f"DOMAIN-SUFFIX,claudeusercontent.com,{AI_CLAUDE_GROUP}",
             # xAI / Meta AI / Azure OpenAI / GitHub Copilot
             f"DOMAIN-SUFFIX,x.ai,{AI_MANUAL_GROUP}",
             f"DOMAIN-SUFFIX,grok.com,{AI_MANUAL_GROUP}",
@@ -1833,19 +1834,6 @@ class RuntimeBackend:
             f"DOMAIN-SUFFIX,githubcopilot.com,{AI_MANUAL_GROUP}",
             # 人机验证与通用 AI 出口保持一致
             f"DOMAIN-SUFFIX,challenges.cloudflare.com,{AI_MANUAL_GROUP}",
-        ]
-        # 大流量开发下载源与国产大模型 API 直连，避免绕海外节点增高延迟或耗尽代理套餐流量
-        bulk_download_direct = [
-            "DOMAIN-SUFFIX,pytorch.org,DIRECT",
-            "DOMAIN-SUFFIX,pypi.org,DIRECT",
-            "DOMAIN-SUFFIX,pythonhosted.org,DIRECT",
-            "DOMAIN-SUFFIX,npmjs.org,DIRECT",
-            "DOMAIN-SUFFIX,npmmirror.com,DIRECT",
-            "DOMAIN-SUFFIX,moonshot.cn,DIRECT",
-            "DOMAIN-SUFFIX,minimaxi.com,DIRECT",
-            "DOMAIN-SUFFIX,minimax.io,DIRECT",
-            "DOMAIN-SUFFIX,deepseek.com,DIRECT",
-            "DOMAIN-SUFFIX,dashscope.aliyuncs.com,DIRECT",
         ]
         mainland_direct = ["GEOIP,CN,DIRECT,no-resolve"]
         rules = data.get("rules") or []
@@ -1883,19 +1871,16 @@ class RuntimeBackend:
         clean_rules = [
             _normalize_ip_cidr_rule(rule)
             for rule in rules
-            if rule not in user_custom_rules
-            and rule not in ai_rules
-            and rule not in bulk_download_direct
+            if _normalize_ip_cidr_rule(rule) not in user_custom_rules
+            and _normalize_ip_cidr_rule(rule) not in ai_rules
             and not _is_ai_conflict_rule(rule)
             and rule not in stale_rules
             and rule not in mainland_direct
             and rule != CHINAMAX_RULE
         ]
 
-        # 用户自定义规则置顶，随后是 AI 与下载直连规则：确保不被任何订阅规则遮蔽
-        front_rules = user_custom_rules + [
-            r for r in (ai_rules + bulk_download_direct) if r not in user_custom_rules
-        ]
+        # 用户自定义规则置顶，随后是已按优先级排好序的 AI / 直连规则（ai_rules 已含 bulk_download_direct 与 lan_direct_rules）
+        front_rules = user_custom_rules + [r for r in ai_rules if r not in user_custom_rules]
 
         match_index = None
         for idx, rule in enumerate(clean_rules):

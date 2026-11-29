@@ -2,6 +2,10 @@ import asyncio
 import threading
 import time
 
+import pytest
+
+pytest.importorskip("textual")
+
 from textual.app import App, ComposeResult
 
 from cproxy.config import AppPaths

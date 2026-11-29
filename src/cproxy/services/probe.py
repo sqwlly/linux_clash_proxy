@@ -1,11 +1,8 @@
 from __future__ import annotations
 
 import json
-import os
 import socket
 import ssl
-import sys
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -185,76 +182,21 @@ _ACTIVE_PATHS_VAR: ContextVar[AppPaths | None] = ContextVar("cproxy_probe_active
 _ACTIVE_PATHS = _ACTIVE_PATHS_VAR
 _FRAGILE_STATE_LOCK = threading.RLock()
 _CONFIG_FRAGILE_CACHE: tuple[str, int, frozenset[str]] = ("", -1, frozenset())
-_DYNAMIC_FRAGILE_CACHE: tuple[str, int, int, dict[str, float]] = ("", -1, -1, {})
-_GEMINI_GEO_BLOCKED_CACHE: tuple[str, int, int, dict[str, float]] = ("", -1, -1, {})
-_CLAUDE_BLOCKED_CACHE: tuple[str, int, int, dict[str, float]] = ("", -1, -1, {})
+_WATCH_TTL_CACHES: dict[str, tuple[str, int, int, dict[str, float]]] = {}
 
 
 def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            if sys.platform != "win32":
-                os.fchmod(fh.fileno(), mode)
-            fh.write(text.encode("utf-8"))
-            fh.flush()
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    from ..config import atomic_write_text
+
+    atomic_write_text(path, text, mode=mode)
 
 
 @contextmanager
 def _advisory_file_lock(lock_path: Path, *, timeout: float = 5.0) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    if sys.platform != "win32":
-        import fcntl
+    from ..config import advisory_file_lock
 
-        with lock_path.open("a+b") as lock_fh:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                try:
-                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
-    else:
-        deadline = time.monotonic() + timeout
-        acquired_fd: int | None = None
-        while True:
-            try:
-                acquired_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
-                break
-            except FileExistsError:
-                try:
-                    if (time.time() - lock_path.stat().st_mtime) > 30.0:
-                        lock_path.unlink(missing_ok=True)
-                        continue
-                except OSError:
-                    pass
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.02)
-            except OSError:
-                break
-        try:
-            yield
-        finally:
-            if acquired_fd is not None:
-                try:
-                    os.close(acquired_fd)
-                except OSError:
-                    pass
-                try:
-                    lock_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+    with advisory_file_lock(lock_path, timeout=timeout):
+        yield
 
 
 def update_ai_watch_state(
@@ -283,10 +225,8 @@ def update_ai_watch_state(
 
 
 def invalidate_probe_state_cache() -> None:
-    global _DYNAMIC_FRAGILE_CACHE, _GEMINI_GEO_BLOCKED_CACHE, _CLAUDE_BLOCKED_CACHE
-    _DYNAMIC_FRAGILE_CACHE = ("", -1, -1, {})
-    _GEMINI_GEO_BLOCKED_CACHE = ("", -1, -1, {})
-    _CLAUDE_BLOCKED_CACHE = ("", -1, -1, {})
+    with _FRAGILE_STATE_LOCK:
+        _WATCH_TTL_CACHES.clear()
 
 
 @contextmanager
@@ -309,25 +249,24 @@ def _load_config_fragile_nodes(paths: AppPaths) -> frozenset[str]:
             return frozenset()
         mtime_ns = cfg_path.stat().st_mtime_ns
         key = str(cfg_path)
-        if _CONFIG_FRAGILE_CACHE[0] == key and _CONFIG_FRAGILE_CACHE[1] == mtime_ns:
-            return _CONFIG_FRAGILE_CACHE[2]
+        with _FRAGILE_STATE_LOCK:
+            if _CONFIG_FRAGILE_CACHE[0] == key and _CONFIG_FRAGILE_CACHE[1] == mtime_ns:
+                return _CONFIG_FRAGILE_CACHE[2]
         cfg = read_config(paths)
         fragile = frozenset(
             str(p.get("name") or "")
             for p in (cfg.get("proxies") or [])
             if isinstance(p, dict) and p.get("name") and is_stream_fragile_proxy(p, str(p.get("name") or ""))
         )
-        _CONFIG_FRAGILE_CACHE = (key, mtime_ns, fragile)
+        with _FRAGILE_STATE_LOCK:
+            _CONFIG_FRAGILE_CACHE = (key, mtime_ns, fragile)
         return fragile
     except Exception:
         return frozenset()
 
 
-def _load_dynamic_fragile_map(paths: AppPaths) -> dict[str, float]:
-    global _DYNAMIC_FRAGILE_CACHE
+def _load_watch_ttl_map(paths: AppPaths, field_name: str) -> dict[str, float]:
     try:
-        import json
-
         from ..config import ai_watch_state_file
 
         state_path = ai_watch_state_file(paths)
@@ -335,40 +274,52 @@ def _load_dynamic_fragile_map(paths: AppPaths) -> dict[str, float]:
             return {}
         st = state_path.stat()
         key = str(state_path)
-        if (
-            _DYNAMIC_FRAGILE_CACHE[0] == key
-            and _DYNAMIC_FRAGILE_CACHE[1] == st.st_mtime_ns
-            and _DYNAMIC_FRAGILE_CACHE[2] == st.st_size
-        ):
-            return _DYNAMIC_FRAGILE_CACHE[3]
+        with _FRAGILE_STATE_LOCK:
+            cached = _WATCH_TTL_CACHES.get(field_name)
+            if cached is not None and cached[0] == key and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+                return dict(cached[3])
         data = json.loads(state_path.read_text(encoding="utf-8"))
-        raw = data.get("stream_fragile") if isinstance(data, dict) else None
+        raw = data.get(field_name) if isinstance(data, dict) else None
         parsed = (
             {str(k): float(v) for k, v in raw.items() if k and isinstance(v, (int, float))}
             if isinstance(raw, dict)
             else {}
         )
-        _DYNAMIC_FRAGILE_CACHE = (key, st.st_mtime_ns, st.st_size, parsed)
-        return parsed
+        with _FRAGILE_STATE_LOCK:
+            _WATCH_TTL_CACHES[field_name] = (key, st.st_mtime_ns, st.st_size, parsed)
+        return dict(parsed)
     except Exception:
         return {}
 
 
-def is_dynamic_stream_fragile(name: str | None, paths: AppPaths | None = None, *, now: float | None = None) -> bool:
+def _is_watch_ttl_active(
+    field_name: str,
+    ttl_seconds: float,
+    name: str | None,
+    paths: AppPaths | None = None,
+    *,
+    now: float | None = None,
+) -> bool:
     if not name:
         return False
     eff_paths = paths or _ACTIVE_PATHS_VAR.get()
     if eff_paths is None:
         return False
-    fragile_map = _load_dynamic_fragile_map(eff_paths)
-    ts = fragile_map.get(str(name))
+    ts = _load_watch_ttl_map(eff_paths, field_name).get(str(name))
     if ts is None:
         return False
     ts_now = time.time() if now is None else now
-    return (ts_now - float(ts)) < STREAM_FRAGILE_TTL_SECONDS
+    return (ts_now - float(ts)) < ttl_seconds
 
 
-def record_stream_fragile_node(paths: AppPaths, name: str | None, *, now: float | None = None) -> None:
+def _record_watch_ttl_node(
+    paths: AppPaths,
+    field_name: str,
+    ttl_seconds: float,
+    name: str | None,
+    *,
+    now: float | None = None,
+) -> None:
     if not name:
         return
     try:
@@ -376,16 +327,16 @@ def record_stream_fragile_node(paths: AppPaths, name: str | None, *, now: float 
         node = str(name)
 
         def _mutate(data: dict[str, Any]) -> bool:
-            sf = data.get("stream_fragile")
-            if not isinstance(sf, dict):
-                sf = {}
-            sf = {
+            raw = data.get(field_name)
+            if not isinstance(raw, dict):
+                raw = {}
+            pruned = {
                 str(k): float(v)
-                for k, v in sf.items()
-                if k and isinstance(v, (int, float)) and (ts_now - float(v)) < STREAM_FRAGILE_TTL_SECONDS
+                for k, v in raw.items()
+                if k and isinstance(v, (int, float)) and (ts_now - float(v)) < ttl_seconds
             }
-            sf[node] = ts_now
-            data["stream_fragile"] = sf
+            pruned[node] = ts_now
+            data[field_name] = pruned
             return True
 
         update_ai_watch_state(paths, _mutate)
@@ -393,7 +344,7 @@ def record_stream_fragile_node(paths: AppPaths, name: str | None, *, now: float 
         pass
 
 
-def clear_stream_fragile_node(paths: AppPaths, name: str | None) -> None:
+def _clear_watch_ttl_node(paths: AppPaths, field_name: str, name: str | None) -> None:
     if not name:
         return
     try:
@@ -404,11 +355,11 @@ def clear_stream_fragile_node(paths: AppPaths, name: str | None) -> None:
         node = str(name)
 
         def _mutate(data: dict[str, Any]) -> bool:
-            sf = data.get("stream_fragile")
-            if not isinstance(sf, dict) or node not in sf:
+            raw = data.get(field_name)
+            if not isinstance(raw, dict) or node not in raw:
                 return False
-            sf.pop(node, None)
-            data["stream_fragile"] = sf
+            raw.pop(node, None)
+            data[field_name] = raw
             return True
 
         update_ai_watch_state(paths, _mutate)
@@ -416,190 +367,56 @@ def clear_stream_fragile_node(paths: AppPaths, name: str | None) -> None:
         pass
 
 
-def _load_gemini_geo_blocked_map(paths: AppPaths) -> dict[str, float]:
-    global _GEMINI_GEO_BLOCKED_CACHE
-    try:
-        from ..config import ai_watch_state_file
+def _load_dynamic_fragile_map(paths: AppPaths) -> dict[str, float]:
+    return _load_watch_ttl_map(paths, "stream_fragile")
 
-        state_path = ai_watch_state_file(paths)
-        if not state_path.exists():
-            return {}
-        st = state_path.stat()
-        key = str(state_path)
-        if (
-            _GEMINI_GEO_BLOCKED_CACHE[0] == key
-            and _GEMINI_GEO_BLOCKED_CACHE[1] == st.st_mtime_ns
-            and _GEMINI_GEO_BLOCKED_CACHE[2] == st.st_size
-        ):
-            return _GEMINI_GEO_BLOCKED_CACHE[3]
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-        raw = data.get("gemini_geo_blocked") if isinstance(data, dict) else None
-        parsed = (
-            {str(k): float(v) for k, v in raw.items() if k and isinstance(v, (int, float))}
-            if isinstance(raw, dict)
-            else {}
-        )
-        _GEMINI_GEO_BLOCKED_CACHE = (key, st.st_mtime_ns, st.st_size, parsed)
-        return parsed
-    except Exception:
-        return {}
+
+def is_dynamic_stream_fragile(name: str | None, paths: AppPaths | None = None, *, now: float | None = None) -> bool:
+    return _is_watch_ttl_active("stream_fragile", STREAM_FRAGILE_TTL_SECONDS, name, paths, now=now)
+
+
+def record_stream_fragile_node(paths: AppPaths, name: str | None, *, now: float | None = None) -> None:
+    _record_watch_ttl_node(paths, "stream_fragile", STREAM_FRAGILE_TTL_SECONDS, name, now=now)
+
+
+def clear_stream_fragile_node(paths: AppPaths, name: str | None) -> None:
+    _clear_watch_ttl_node(paths, "stream_fragile", name)
+
+
+def _load_gemini_geo_blocked_map(paths: AppPaths) -> dict[str, float]:
+    return _load_watch_ttl_map(paths, "gemini_geo_blocked")
 
 
 def is_gemini_geo_blocked(name: str | None, paths: AppPaths | None = None, *, now: float | None = None) -> bool:
     """判断节点是否近期被 Google/Gemini 判定为地区受限（CN 送中 / HK / RU 等）。"""
-    if not name:
-        return False
-    eff_paths = paths or _ACTIVE_PATHS_VAR.get()
-    if eff_paths is None:
-        return False
-    blocked_map = _load_gemini_geo_blocked_map(eff_paths)
-    ts = blocked_map.get(str(name))
-    if ts is None:
-        return False
-    ts_now = time.time() if now is None else now
-    return (ts_now - float(ts)) < GEMINI_GEO_BLOCKED_TTL_SECONDS
+    return _is_watch_ttl_active("gemini_geo_blocked", GEMINI_GEO_BLOCKED_TTL_SECONDS, name, paths, now=now)
 
 
 def record_gemini_geo_blocked_node(paths: AppPaths, name: str | None, *, now: float | None = None) -> None:
     """持久化记录节点在 AI-GEMINI 上触发地区门禁（TTL 12 小时，防止 fallback / rebalance 反复切回送中节点）。"""
-    if not name:
-        return
-    try:
-        ts_now = time.time() if now is None else now
-        node = str(name)
-
-        def _mutate(data: dict[str, Any]) -> bool:
-            gb = data.get("gemini_geo_blocked")
-            if not isinstance(gb, dict):
-                gb = {}
-            gb = {
-                str(k): float(v)
-                for k, v in gb.items()
-                if k and isinstance(v, (int, float)) and (ts_now - float(v)) < GEMINI_GEO_BLOCKED_TTL_SECONDS
-            }
-            gb[node] = ts_now
-            data["gemini_geo_blocked"] = gb
-            return True
-
-        update_ai_watch_state(paths, _mutate)
-    except Exception:
-        pass
+    _record_watch_ttl_node(paths, "gemini_geo_blocked", GEMINI_GEO_BLOCKED_TTL_SECONDS, name, now=now)
 
 
 def clear_gemini_geo_blocked_node(paths: AppPaths, name: str | None) -> None:
-    if not name:
-        return
-    try:
-        from ..config import ai_watch_state_file
-
-        if not ai_watch_state_file(paths).exists():
-            return
-        node = str(name)
-
-        def _mutate(data: dict[str, Any]) -> bool:
-            gb = data.get("gemini_geo_blocked")
-            if not isinstance(gb, dict) or node not in gb:
-                return False
-            gb.pop(node, None)
-            data["gemini_geo_blocked"] = gb
-            return True
-
-        update_ai_watch_state(paths, _mutate)
-    except Exception:
-        pass
+    _clear_watch_ttl_node(paths, "gemini_geo_blocked", name)
 
 
 def _load_claude_blocked_map(paths: AppPaths) -> dict[str, float]:
-    global _CLAUDE_BLOCKED_CACHE
-    try:
-        from ..config import ai_watch_state_file
-
-        state_path = ai_watch_state_file(paths)
-        if not state_path.exists():
-            return {}
-        st = state_path.stat()
-        key = str(state_path)
-        if (
-            _CLAUDE_BLOCKED_CACHE[0] == key
-            and _CLAUDE_BLOCKED_CACHE[1] == st.st_mtime_ns
-            and _CLAUDE_BLOCKED_CACHE[2] == st.st_size
-        ):
-            return _CLAUDE_BLOCKED_CACHE[3]
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-        raw = data.get("claude_blocked") if isinstance(data, dict) else None
-        parsed = (
-            {str(k): float(v) for k, v in raw.items() if k and isinstance(v, (int, float))}
-            if isinstance(raw, dict)
-            else {}
-        )
-        _CLAUDE_BLOCKED_CACHE = (key, st.st_mtime_ns, st.st_size, parsed)
-        return parsed
-    except Exception:
-        return {}
+    return _load_watch_ttl_map(paths, "claude_blocked")
 
 
 def is_claude_blocked(name: str | None, paths: AppPaths | None = None, *, now: float | None = None) -> bool:
     """判断节点是否近期被 Anthropic / Claude 判定为 403/地区风控隔离。"""
-    if not name:
-        return False
-    eff_paths = paths or _ACTIVE_PATHS_VAR.get()
-    if eff_paths is None:
-        return False
-    blocked_map = _load_claude_blocked_map(eff_paths)
-    ts = blocked_map.get(str(name))
-    if ts is None:
-        return False
-    ts_now = time.time() if now is None else now
-    return (ts_now - float(ts)) < CLAUDE_BLOCKED_TTL_SECONDS
+    return _is_watch_ttl_active("claude_blocked", CLAUDE_BLOCKED_TTL_SECONDS, name, paths, now=now)
 
 
 def record_claude_blocked_node(paths: AppPaths, name: str | None, *, now: float | None = None) -> None:
     """持久化记录节点在 AI-CLAUDE 上触发 403/地区风控（TTL 12 小时）。"""
-    if not name:
-        return
-    try:
-        ts_now = time.time() if now is None else now
-        node = str(name)
-
-        def _mutate(data: dict[str, Any]) -> bool:
-            cb = data.get("claude_blocked")
-            if not isinstance(cb, dict):
-                cb = {}
-            cb = {
-                str(k): float(v)
-                for k, v in cb.items()
-                if k and isinstance(v, (int, float)) and (ts_now - float(v)) < CLAUDE_BLOCKED_TTL_SECONDS
-            }
-            cb[node] = ts_now
-            data["claude_blocked"] = cb
-            return True
-
-        update_ai_watch_state(paths, _mutate)
-    except Exception:
-        pass
+    _record_watch_ttl_node(paths, "claude_blocked", CLAUDE_BLOCKED_TTL_SECONDS, name, now=now)
 
 
 def clear_claude_blocked_node(paths: AppPaths, name: str | None) -> None:
-    if not name:
-        return
-    try:
-        from ..config import ai_watch_state_file
-
-        if not ai_watch_state_file(paths).exists():
-            return
-        node = str(name)
-
-        def _mutate(data: dict[str, Any]) -> bool:
-            cb = data.get("claude_blocked")
-            if not isinstance(cb, dict) or node not in cb:
-                return False
-            cb.pop(node, None)
-            data["claude_blocked"] = cb
-            return True
-
-        update_ai_watch_state(paths, _mutate)
-    except Exception:
-        pass
+    _clear_watch_ttl_node(paths, "claude_blocked", name)
 
 
 def is_static_iepl_node(name: str | None, paths: AppPaths | None = None) -> bool:

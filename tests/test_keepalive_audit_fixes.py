@@ -142,6 +142,7 @@ def test_ensure_local_ca_checks_debian_anchor_path(
     target_mtime = 1_750_000_123.0
     os.utime(deb_anchor, (target_mtime, target_mtime))
 
+    monkeypatch.setattr(h2_mod.sys, "platform", "linux")
     monkeypatch.setattr(
         h2_mod,
         "_SYSTEM_CA_ANCHOR_PATHS",
@@ -490,10 +491,12 @@ def test_forwarders_cancel_all_child_tasks_on_cancellation() -> None:
         w6.close()
 
         hold.set()
-        await asyncio.sleep(0.05)
-        leaked = [t for t in asyncio.all_tasks() - before_tasks if not t.done()]
         pref_srv.close()
         srv.close()
+        await pref_srv.wait_closed()
+        await srv.wait_closed()
+        await asyncio.sleep(0.05)
+        leaked = [t for t in asyncio.all_tasks() - before_tasks if not t.done()]
         assert leaked == []
 
     asyncio.run(_run())
@@ -1030,8 +1033,8 @@ def test_reap_stale_agy_processes_fails_closed_and_codex_uri_special_chars(tmp_p
     )
     assert reaped == [] and killed == []
 
-    # Codex SQLite path with '#', '?', '%' opens cleanly via as_uri()
-    codex_dir = tmp_path / "codex#?%dir"
+    # Codex SQLite path with '#', '%' (and '?' on POSIX; NTFS forbids '?') opens cleanly via as_uri()
+    codex_dir = tmp_path / ("codex#%dir" if sys.platform == "win32" else "codex#?%dir")
     codex_dir.mkdir()
     db_file = codex_dir / "logs_1.sqlite"
     now_epoch = int(time.time())

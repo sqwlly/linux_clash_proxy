@@ -1,9 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
-import sys
-import tempfile
 import time
 from collections import deque
 from collections.abc import Iterator
@@ -117,69 +114,16 @@ def load_history_rows(history_path: Path, limit: int) -> list[dict]:
 
 @contextmanager
 def _history_lock(lock_path: Path, *, timeout: float = 5.0) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    if sys.platform != "win32":
-        import fcntl
+    from ..config import advisory_file_lock
 
-        with lock_path.open("a+b") as lock_fh:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                try:
-                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
-    else:
-        deadline = time.monotonic() + timeout
-        acquired_fd: int | None = None
-        while True:
-            try:
-                acquired_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
-                break
-            except FileExistsError:
-                try:
-                    if (time.time() - lock_path.stat().st_mtime) > 30.0:
-                        lock_path.unlink(missing_ok=True)
-                        continue
-                except OSError:
-                    pass
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.02)
-            except OSError:
-                break
-        try:
-            yield
-        finally:
-            if acquired_fd is not None:
-                try:
-                    os.close(acquired_fd)
-                except OSError:
-                    pass
-                try:
-                    lock_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+    with advisory_file_lock(lock_path, timeout=timeout):
+        yield
 
 
 def _atomic_write_history(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            if sys.platform != "win32":
-                os.fchmod(fh.fileno(), 0o600)
-            fh.write(text.encode("utf-8"))
-            fh.flush()
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    from ..config import atomic_write_text
+
+    atomic_write_text(path, text, mode=0o600)
 
 
 def record_probe_history(

@@ -24,9 +24,9 @@ ARCHIVE="cproxy-${VERSION}-source.tar.gz"
 
 mkdir -p "$OUT_DIR"
 
-# 仅打包 git 已追踪文件，防止把未追踪的本地配置/凭据打进发布包
+# 仅打包 git 已追踪文件，排除本地数据与内部审计/规划文档，防止未追踪凭据或内部报告混入发布包
 git -C "$ROOT_DIR" ls-files --cached -z \
-    | grep -zv '^\.data/' \
+    | grep -zvE '^(\.data/|docs/plans/|deep-research-report\.md$|CODE_REVIEW\.md$)' \
     | tar -C "$ROOT_DIR" --null -czf "${OUT_DIR}/${ARCHIVE}" --files-from=-
 
 (

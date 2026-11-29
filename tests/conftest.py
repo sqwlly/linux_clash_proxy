@@ -69,8 +69,8 @@ def isolate_xdg_environment(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(home))
     if os.name == "nt":
         monkeypatch.setenv("USERPROFILE", str(home))
-        monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
-        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+        monkeypatch.setenv("APPDATA", str(home / "AppData" / "Roaming"))
+        monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.setenv(name, "127.0.0.1,localhost")
     monkeypatch.setenv("CPROXY_NO_SYSTEMD", "1")

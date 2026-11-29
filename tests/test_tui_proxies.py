@@ -1,6 +1,10 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
+pytest.importorskip("textual")
+
 from textual.app import App, ComposeResult
 from textual.widgets import Button, DataTable
 

@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tarfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -41,6 +42,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX bash environment")
 def test_bash_completion_never_executes_command_substitution_in_node_names(tmp_path: Path) -> None:
     pwn_marker = tmp_path / "pwn"
     backtick_marker = tmp_path / "pwn_bt"
@@ -497,6 +499,7 @@ def test_bundle_import_preserves_real_subscriptions_and_validates_urls_and_rules
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX bash environment")
 def test_verify_ga_artifacts_rejects_traversal_and_sha_mismatch(tmp_path: Path) -> None:
     out_dir = tmp_path / "ga"
     build = subprocess.run(
@@ -554,6 +557,7 @@ def test_windows_scripts_and_gitattributes() -> None:
     assert "cproxy-daemon.exe" in ps1.split("if ($Uninstall)")[1].split("exit 0")[0]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX bash environment")
 def test_install_script_copies_ruleset_uses_pipx_venv_and_handles_cron_and_special_paths(tmp_path: Path) -> None:
     home_dir = tmp_path / "home&dir"
     home_dir.mkdir()

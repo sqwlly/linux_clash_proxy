@@ -17,9 +17,9 @@ const AI_MANUAL_REGION_ORDER = ["US", "JP", "SG", "KR", "GB", "TW", "FR", "DE"];
 const AI_CLAUDE_PREFER = [];
 const AI_GEMINI_PREFER = [];
 const AI_MANUAL_PREFER = [];
-const PREFER_REGION_CODES = new Set(["HK", "JP", "KR", "SG", "TW", "US", "AU", "BR", "AE", "DE", "FR", "GB", "UK"]);
+const PREFER_REGION_CODES = new Set(["HK", "JP", "KR", "SG", "TW", "US", "AU", "BR", "AE", "DE", "FR", "GB", "UK", "IN"]);
 
-const PANEL_INFO_RE = /剩余流量|套餐到期|距离下次重置|官网|群组|导航|下次重置|到期时间|流量重置|重置剩余|过期时间|有效期|Expire|Traffic|网址|公告|客服|频道|\b\d+(?:\.\d+)?\s*[KMGTPE]i?B\s*(?:[|/]|of)\s*\d+(?:\.\d+)?\s*[KMGTPE]i?B\b/i;
+const PANEL_INFO_RE = /剩余流量|套餐到期|距离下次重置|官网|官網|群组|导航|下次重置|到期时间|流量重置|重置剩余|过期时间|有效期|Expire|Traffic|网址|網址|公告|客服|频道|\b\d+(?:\.\d+)?\s*[KMGTPE]i?B\s*(?:[|/]|of)\s*\d+(?:\.\d+)?\s*[KMGTPE]i?B\b/i;
 
 const REGION_PATTERNS = [
   ["HK", /🇭🇰|香港|Hong\s*Kong|(?<![A-Za-z0-9])HKG?(?![A-Za-z0-9])|(?<![A-Za-z0-9])HK\d/i],
@@ -31,9 +31,10 @@ const REGION_PATTERNS = [
   ["AU", /🇦🇺|澳大利亚|澳洲|悉尼|雪梨|墨尔本|Australia|Sydney|(?<![A-Za-z0-9])AUS?(?![A-Za-z0-9])|(?<![A-Za-z0-9])AU(?![A-Za-z0-9])|(?<![A-Za-z0-9])AU\d/i],
   ["BR", /🇧🇷|巴西|圣保罗|聖保羅|Brazil|Sao\s*Paulo|(?<![A-Za-z0-9])BRA?(?![A-Za-z0-9])|(?<![A-Za-z0-9])BR(?![A-Za-z0-9])|(?<![A-Za-z0-9])BR\d/i],
   ["AE", /🇦🇪|阿联酋|阿聯酋|迪拜|杜拜|Dubai|UAE|(?<![A-Za-z0-9])AE(?![A-Za-z0-9])/i],
-  ["DE", /🇩🇪|德国|德國|法兰克福|法蘭克福|慕尼黑|Germany|Frankfurt|(?<![A-Za-z0-9])DEU?(?![A-Za-z0-9])|(?<![A-Za-z0-9])DE(?![A-Za-z0-9])|(?<![A-Za-z0-9])DE\d/i],
+  ["DE", /🇩🇪|德国|德國|法兰克福|法蘭克福|慕尼黑|Germany|Frankfurt|(?<![A-Za-z0-9])DEU(?![A-Za-z0-9])/i, /(?<![A-Za-z0-9])DE(?![A-Za-z0-9])|(?<![A-Za-z0-9])DE\d/],
   ["FR", /🇫🇷|法国|法國|巴黎|France|Paris|(?<![A-Za-z0-9])FRA?(?![A-Za-z0-9])|(?<![A-Za-z0-9])FR(?![A-Za-z0-9])|(?<![A-Za-z0-9])FR\d/i],
-  ["GB", /🇬🇧|英国|英國|伦敦|倫敦|United\s*Kingdom|Britain|London|England|(?<![A-Za-z0-9])UK(?![A-Za-z0-9])|(?<!\d\s*)(?<!\d)(?<![A-Za-z0-9])GBR?(?![A-Za-z0-9])|(?<![A-Za-z0-9])GB\d/i],
+  ["GB", /🇬🇧|英国|英國|伦敦|倫敦|United\s*Kingdom|Britain|London|England|(?<![A-Za-z0-9])UK(?![A-Za-z0-9])|(?<![A-Za-z0-9])UK\d|(?<!\d\s*)(?<!\d)(?<![A-Za-z0-9])GBR?(?![A-Za-z0-9])|(?<![A-Za-z0-9])GB\d/i],
+  ["IN", /🇮🇳|印度|孟买|India|Mumbai|(?<![A-Za-z0-9])IND(?![A-Za-z0-9])/i, /(?<![A-Za-z0-9])IN(?![A-Za-z0-9])|(?<![A-Za-z0-9])IN\d/],
 ];
 
 const AI_DOMAINS = new Set([
@@ -73,8 +74,10 @@ function isLocalLoopbackProxy(proxy) {
 
 function matchRegion(name) {
   const text = String(name || "");
-  for (const [code, regex] of REGION_PATTERNS) {
-    if (regex.test(text)) return code;
+  for (const [code, ...regexes] of REGION_PATTERNS) {
+    for (const regex of regexes) {
+      if (regex.test(text)) return code;
+    }
   }
   return "OTHER";
 }
@@ -90,7 +93,7 @@ function parseMultiplier(name) {
     const m = text.match(re);
     if (m) {
       const val = parseFloat(m[1]);
-      if (Number.isFinite(val)) return val;
+      if (Number.isFinite(val) && val >= 0.0 && val <= 100.0) return val;
     }
   }
   return 1.0;
@@ -203,15 +206,22 @@ function dedupeProxyNames(config) {
   for (const group of config["proxy-groups"]) {
     if (!group || !Array.isArray(group.proxies)) continue;
     const groupSeen = new Map();
-    group.proxies = group.proxies.map(member => {
+    const emitted = new Set();
+    const rewritten = [];
+    for (const member of group.proxies) {
       const m = String(member);
-      if (!suffixMap.has(m)) return member;
+      if (!suffixMap.has(m)) {
+        rewritten.push(member);
+        continue;
+      }
       const idx = groupSeen.get(m) || 0;
       groupSeen.set(m, idx + 1);
-      if (idx === 0) return member;
-      const replacements = suffixMap.get(m);
-      return replacements[idx - 1] || member;
-    });
+      const nextMember = idx === 0 ? member : suffixMap.get(m)[idx - 1];
+      if (!nextMember || emitted.has(String(nextMember))) continue;
+      emitted.add(String(nextMember));
+      rewritten.push(nextMember);
+    }
+    group.proxies = rewritten;
   }
 }
 
@@ -264,7 +274,7 @@ function isAiConflictRule(rule) {
   } else {
     return false;
   }
-  const target = parts[parts.length - 1];
+  const target = parts[2];
   return hit && ![
     "AI-MANUAL",
     "AI-GEMINI",
@@ -288,6 +298,17 @@ function normalizeIpCidrRule(rule) {
 
 function main(config) {
   if (!config || typeof config !== "object") return config;
+
+  // 先确认存在有效内联节点（兼容 proxy-providers 纯引用型配置，避免半途修改 dns/tun/ipv6 后直接返回）
+  const preCheckProxies = Array.isArray(config.proxies)
+    ? config.proxies.filter(p => !(p && typeof p === "object" && p.name === "H2-KEEPALIVE"))
+    : [];
+  const hasAnyValidNode = preCheckProxies.some(
+    p => p && p.name && !isLocalLoopbackProxy(p) && !isPanelInfoNode(String(p.name))
+  );
+  if (!hasAnyValidNode) {
+    return config;
+  }
 
   // 1. 消歧重名节点、放宽 anytls 空闲会话超时 & 优选 443 WS CDN 子域
   dedupeProxyNames(config);
@@ -355,7 +376,7 @@ function main(config) {
   }
 
   const buckets = new Map();
-  for (const code of ["US", "JP", "SG", "KR", "TW", "GB", "DE", "FR", "BR", "AE", "AU", "HK", "OTHER"]) {
+  for (const code of ["US", "JP", "SG", "KR", "TW", "GB", "DE", "FR", "BR", "AE", "AU", "HK", "IN", "OTHER"]) {
     buckets.set(code, []);
   }
   for (const p of proxies) {
@@ -556,6 +577,28 @@ function main(config) {
   const claudeKeepaliveRule =
     "AND,((DOMAIN,api.anthropic.com),(NETWORK,TCP),(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN))),(NOT,((OR,((PROCESS-NAME,chrome.exe),(PROCESS-NAME,msedge.exe),(PROCESS-NAME,firefox.exe),(PROCESS-NAME,brave.exe)))))),AI-CLAUDE-KEEPALIVE";
 
+  const bulkDownloadDirect = [
+    "DOMAIN-SUFFIX,pytorch.org,DIRECT",
+    "DOMAIN-SUFFIX,pypi.org,DIRECT",
+    "DOMAIN-SUFFIX,pythonhosted.org,DIRECT",
+    "DOMAIN-SUFFIX,npmjs.org,DIRECT",
+    "DOMAIN-SUFFIX,npmmirror.com,DIRECT",
+    "DOMAIN-SUFFIX,moonshot.cn,DIRECT",
+    "DOMAIN-SUFFIX,minimaxi.com,DIRECT",
+    "DOMAIN-SUFFIX,minimax.io,DIRECT",
+    "DOMAIN-SUFFIX,deepseek.com,DIRECT",
+    "DOMAIN-SUFFIX,dashscope.aliyuncs.com,DIRECT",
+  ];
+  const lanDirectRules = [
+    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+    "IP-CIDR6,::1/128,DIRECT,no-resolve",
+    "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+    "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+  ];
+
   const aiRules = [
     "DOMAIN-SUFFIX,google.com,AI-GEMINI",
     "DOMAIN,play.googleapis.com,REJECT",
@@ -568,7 +611,16 @@ function main(config) {
     "DOMAIN-KEYWORD,antigravity,AI-GEMINI",
     "DOMAIN-KEYWORD,gemini,AI-GEMINI",
     "DOMAIN-SUFFIX,goog,AI-GEMINI",
+    // Anthropic / Claude Code 排在 PROCESS-NAME,agy/codex 之前，防止被通用进程规则抢占
+    claudeKeepaliveRule,
+    "DOMAIN-SUFFIX,anthropic.com,AI-CLAUDE",
+    "DOMAIN-SUFFIX,claude.ai,AI-CLAUDE",
+    "DOMAIN-SUFFIX,claude.com,AI-CLAUDE",
+    "DOMAIN-SUFFIX,claudeusercontent.com,AI-CLAUDE",
     codexKeepaliveRule,
+    // 大流量开发下载源、国产大模型 API 与局域网/回环直连排在 PROCESS-NAME 之前
+    ...bulkDownloadDirect,
+    ...lanDirectRules,
     "PROCESS-NAME,agy,AI-MANUAL",
     "PROCESS-NAME,agy.exe,AI-MANUAL",
     "PROCESS-NAME-REGEX,^agy\\.[0-9]+\\.old,AI-MANUAL",
@@ -596,11 +648,6 @@ function main(config) {
     "DOMAIN,chat.openai.com.cdn.cloudflare.net,AI-MANUAL",
     "DOMAIN-SUFFIX,sora.com,AI-MANUAL",
     "DOMAIN,cdn.auth0.com,AI-MANUAL",
-    claudeKeepaliveRule,
-    "DOMAIN-SUFFIX,anthropic.com,AI-CLAUDE",
-    "DOMAIN-SUFFIX,claude.ai,AI-CLAUDE",
-    "DOMAIN-SUFFIX,claude.com,AI-CLAUDE",
-    "DOMAIN-SUFFIX,claudeusercontent.com,AI-CLAUDE",
     "DOMAIN-SUFFIX,x.ai,AI-MANUAL",
     "DOMAIN-SUFFIX,grok.com,AI-MANUAL",
     "DOMAIN-SUFFIX,meta.ai,AI-MANUAL",
@@ -663,19 +710,7 @@ function main(config) {
     "DOMAIN-SUFFIX,nn.com,DIRECT",
   ];
 
-  const bulkDownloadDirect = [
-    "DOMAIN-SUFFIX,pytorch.org,DIRECT",
-    "DOMAIN-SUFFIX,pypi.org,DIRECT",
-    "DOMAIN-SUFFIX,pythonhosted.org,DIRECT",
-    "DOMAIN-SUFFIX,npmjs.org,DIRECT",
-    "DOMAIN-SUFFIX,npmmirror.com,DIRECT",
-    "DOMAIN-SUFFIX,moonshot.cn,DIRECT",
-    "DOMAIN-SUFFIX,minimaxi.com,DIRECT",
-    "DOMAIN-SUFFIX,minimax.io,DIRECT",
-    "DOMAIN-SUFFIX,deepseek.com,DIRECT",
-    "DOMAIN-SUFFIX,dashscope.aliyuncs.com,DIRECT",
-  ];
-
+  const mainlandDirect = "GEOIP,CN,DIRECT,no-resolve";
   const staleRules = new Set([
     "DOMAIN-SUFFIX,cursor.sh,DIRECT",
     "DOMAIN,safebrowsing.googleapis.com,DIRECT",
@@ -701,12 +736,35 @@ function main(config) {
     );
   };
 
-  const frontSet = new Set([...aiRules, ...gameDirectRules, ...bulkDownloadDirect]);
+  const frontRules = [...aiRules, ...gameDirectRules];
+  const frontSet = new Set(frontRules);
   const rawRules = Array.isArray(config.rules) ? config.rules : [];
+  const hadBareGeoipCn = rawRules.some(r => typeof r === "string" && r.trim() === "GEOIP,CN,DIRECT");
   const cleanRules = rawRules
     .map(normalizeIpCidrRule)
-    .filter(r => !frontSet.has(r) && !staleRules.has(r) && !isLegacyKeepaliveRule(r) && !isAiConflictRule(r));
+    .filter(
+      r =>
+        !frontSet.has(r) &&
+        !staleRules.has(r) &&
+        r !== mainlandDirect &&
+        !isLegacyKeepaliveRule(r) &&
+        !isAiConflictRule(r)
+    );
+  const hadNoResolveGeoipCn = rawRules.some(r => typeof r === "string" && r.trim() === mainlandDirect);
 
-  config.rules = [...aiRules, ...gameDirectRules, ...bulkDownloadDirect, ...cleanRules];
+  const matchIdx = cleanRules.findIndex(
+    r => typeof r === "string" && /^(?:MATCH|FINAL),/i.test(r.trim())
+  );
+  const tailGeoip = hadBareGeoipCn || hadNoResolveGeoipCn || matchIdx >= 0 ? [mainlandDirect] : [];
+  if (matchIdx === -1) {
+    config.rules = [...frontRules, ...cleanRules, ...tailGeoip];
+  } else {
+    config.rules = [
+      ...frontRules,
+      ...cleanRules.slice(0, matchIdx),
+      ...tailGeoip,
+      ...cleanRules.slice(matchIdx),
+    ];
+  }
   return config;
 }

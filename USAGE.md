@@ -472,3 +472,81 @@ cproxy list-nodes "AI-MANUAL" --raw
 cproxy current "AI-MANUAL" --raw
 cproxy test-group "AI-AUTO" --raw
 ```
+
+## AI 出口独立分组、看门狗与保活网关
+
+`cproxy` 自动维护三条独立的 AI 出口策略组（配置偏好键：`ai-manual-prefer`、`ai-gemini-prefer`、`ai-claude-prefer`）：
+
+- **`AI-MANUAL`**：OpenAI / Codex / Copilot 及通用 AI 流量；
+- **`AI-GEMINI`**：Google / Gemini / Cloud Code / Antigravity 流量（自动跳过地区受限节点）；
+- **`AI-CLAUDE`**：Anthropic / Claude Code 流量（覆盖 `api.anthropic.com`、`claude.ai`、`claude.com`、`claudeusercontent.com`、`platform.claude.com`，自动排除香港并对 403/风控节点做 12h 隔离）。
+
+常用 AI 调度与保活命令：
+
+```bash
+# 按场景自动匹配对应出口组并探测切流（claude→AI-CLAUDE, gemini→AI-GEMINI, codex→AI-MANUAL）
+cproxy ai-use claude
+cproxy ai-use gemini
+cproxy ai-use codex
+
+# 执行语义看门狗（20s timer 自动驱动，支持 --dry-run）
+cproxy ai-watch
+
+# 多轮稳定度重排全部 AI 出口并热重载（30m timer 自动驱动）
+cproxy ai-rebalance
+
+# 启动本地 :7895 HTTP/2 & WebSocket PING 保活网关（--upstream-port 默认自动读取 config.yaml 的 mixed-port）
+cproxy h2-keepalive --daemon
+```
+
+## Windows / Clash Verge (Rev) 旁路模式
+
+在 Windows 上可由 Clash Verge (Rev) 管理 Mihomo 内核与界面，`cproxy` 以旁路模式提供策略注入、守护看护与偏好双向同步：
+
+```powershell
+# 一键安装、注入 Script.js、注册后台计划任务并验证状态（或直接双击 setup-windows-verge.bat）
+.\scripts\windows\install-verge-task.ps1
+
+# 日常核验控制面、策略组、:7895 保活网关、守护心跳与近期切流
+cproxy verge
+
+# 单步执行一次看护/重排，或手动导出预处理脚本
+cproxy verge once
+cproxy verge script --output clash-verge-script.js
+```
+
+在 Clash Verge GUI 中手动切换 AI 出口叶子节点后，后台守护进程会自动将其同步回 `config.yaml` 的 `ai-*-prefer` 与 `Script.js`。
+
+## 日常运维增强命令
+
+```bash
+# 追查域名/IP/进程命中的分流规则与实际出口链路
+cproxy why api.anthropic.com --process claude
+
+# 临时或永久屏蔽故障节点，或解除屏蔽（加 --apply 立即重渲染热重载）
+cproxy ban "香港 01" --hours 24 --reason "403风控" --apply
+cproxy unban "香港 01" --apply
+
+# 免改 YAML 添加/删除置顶自定义分流规则
+cproxy rule add perplexity.ai ai --apply
+cproxy rule list
+cproxy rule remove perplexity.ai --apply
+
+# 精准断开分裂出口或指定目标（ai/gemini/claude/域名/进程/all）的陈旧长连接
+cproxy flush --stale
+cproxy flush claude
+
+# 查看各订阅源健康度评分卡 / 实时网速 / 出口 IP 纯净度
+cproxy benchmark
+cproxy speed --watch
+cproxy ip-check
+
+# 导出（可选脱敏）与导入配置/规则/屏蔽/排序 Bundle
+cproxy export --output backup.yaml --redact
+cproxy import backup.yaml --apply
+
+# 配置 Webhook 或桌面告警通知 / 输出 Shell 或 tmux 状态栏片段
+cproxy notify set --webhook "https://hooks.example.com/..."
+cproxy notify test
+cproxy prompt --format full
+```

@@ -16,9 +16,11 @@ import select
 import sys
 from collections.abc import Callable, Iterable, Sequence
 
-if os.name != "nt":
+if sys.platform != "win32":
     import termios
     import tty
+else:
+    import msvcrt
 
 from .cli_render import _display_width, _pad_left, _pad_right, _section_heading
 
@@ -51,8 +53,49 @@ class NotATerminalError(RuntimeError):
     """当前环境无法交互（非 TTY 或 TERM=dumb）——调用方据此降级。"""
 
 
+def _enable_windows_ansi() -> bool:
+    """在 Windows 控制台开启 Virtual Terminal Processing，使 ANSI 光标移动与反显生效。"""
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return True  # Windows Terminal / PTY 环境已原生支持 ANSI
+        if not (mode.value & 0x0004):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+        return True
+    except Exception:
+        return True
+
+
+def _windows_read_key() -> Callable[[], str | None]:
+    """Windows 控制台逐键读取（基于标准库 msvcrt.getwch，无需 termios/textual）。"""
+    _EXT_MAP = {
+        "H": "\x1b[A",  # Up
+        "P": "\x1b[B",  # Down
+        "K": "\x1b[D",  # Left
+        "M": "\x1b[C",  # Right
+        "G": "\x1b[H",  # Home
+        "O": "\x1b[F",  # End
+    }
+
+    def read() -> str | None:
+        assert sys.platform == "win32"
+        ch = msvcrt.getwch()
+        if ch in ("\x00", "\xe0"):
+            ext = msvcrt.getwch()
+            return _EXT_MAP.get(ext, "")
+        return ch
+
+    return read
+
+
 def interactive_supported() -> bool:
-    return os.name != "nt" and sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+    return sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
 
 
 def select_one(
@@ -92,8 +135,6 @@ def select_one(
     if not interactive_supported():
         raise NotATerminalError("当前不是交互终端")
 
-    fd = sys.stdin.fileno()
-    saved = termios.tcgetattr(fd)
     drawn = 0
 
     def draw(filtered: list[str], position: int, query: str, searching: bool) -> None:
@@ -109,25 +150,44 @@ def select_one(
             back_hint=back_hint,
         )
 
-    try:
-        tty.setcbreak(fd)
-        _write(_HIDE_CURSOR)
-        return _loop(
-            choices, index,
-            read_key=_terminal_read_key(fd),
-            draw=draw,
-            current=current,
-            back_hint=back_hint,
-        )
-    except KeyboardInterrupt:
-        return None
-    finally:
-        # 第一件事就是还原终端：即便上面任何一步炸了，也不能留下烂终端
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-        # 把这一帧菜单擦掉，光标回到起点——否则下一级 select_one 会画在下面，
-        # 上一屏的标题/页脚残留叠在一起（这正是「信息残留、回不去」的观感来源）
-        _clear_frame(drawn)
-        _write(_SHOW_CURSOR)
+    if sys.platform == "win32":
+        _enable_windows_ansi()
+        try:
+            _write(_HIDE_CURSOR)
+            return _loop(
+                choices, index,
+                read_key=_windows_read_key(),
+                draw=draw,
+                current=current,
+                back_hint=back_hint,
+            )
+        except KeyboardInterrupt:
+            return None
+        finally:
+            _clear_frame(drawn)
+            _write(_SHOW_CURSOR)
+    else:
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            _write(_HIDE_CURSOR)
+            return _loop(
+                choices, index,
+                read_key=_terminal_read_key(fd),
+                draw=draw,
+                current=current,
+                back_hint=back_hint,
+            )
+        except KeyboardInterrupt:
+            return None
+        finally:
+            # 第一件事就是还原终端：即便上面任何一步炸了，也不能留下烂终端
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+            # 把这一帧菜单擦掉，光标回到起点——否则下一级 select_one 会画在下面，
+            # 上一屏的标题/页脚残留叠在一起（这正是「信息残留、回不去」的观感来源）
+            _clear_frame(drawn)
+            _write(_SHOW_CURSOR)
 
 
 def _fuzzy_match(name: str, query: str) -> bool:

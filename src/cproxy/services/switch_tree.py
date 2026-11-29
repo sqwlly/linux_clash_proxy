@@ -65,7 +65,7 @@ class SwitchChoice:
     drillable: bool = False
     current: bool = False
     path: tuple[tuple[str, str], ...] = ()
-    children: tuple["SwitchChoice", ...] = field(default_factory=tuple)
+    children: tuple[SwitchChoice, ...] = field(default_factory=tuple)
     group_name: str = ""
 
 

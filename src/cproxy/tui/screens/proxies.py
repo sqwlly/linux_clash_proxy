@@ -40,7 +40,7 @@ def _sync_table_rows(table: DataTable, rows: Mapping[str, tuple[str | Text, ...]
     column_keys = [column.key for column in table.ordered_columns]
     for key, cells in rows.items():
         if key in table.rows:
-            for column_key, value in zip(column_keys, cells):
+            for column_key, value in zip(column_keys, cells, strict=True):
                 if table.get_cell(key, column_key) != value:
                     table.update_cell(key, column_key, value, update_width=True)
         else:
@@ -415,7 +415,7 @@ class ProxiesScreen(Widget):
             QueryService(self.paths).switch_group(group_name, node_name)
             if group_name in ("AI-CLAUDE", "AI-MANUAL", "AI-GEMINI"):
                 try:
-                    from ...services.verge import persist_manual_ai_prefer
+                    from ...services.ai_prefer import persist_manual_ai_prefer
 
                     persist_manual_ai_prefer(self.paths, group_name, node_name)
                 except Exception:

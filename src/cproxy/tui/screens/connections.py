@@ -45,7 +45,7 @@ def _sync_table_rows(table: DataTable, column_keys, desired: Sequence[tuple[str,
     for key, cells in desired:
         if key in table.rows:
             existing = table.get_row(key)
-            for column_key, old, new in zip(column_keys, existing, cells):
+            for column_key, old, new in zip(column_keys, existing, cells, strict=True):
                 if old != new:
                     table.update_cell(key, column_key, new, update_width=True)
         else:

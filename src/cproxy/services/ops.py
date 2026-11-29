@@ -212,7 +212,7 @@ def build_incident(paths: AppPaths, profile: str = "codex") -> list[IncidentSect
     if not service_lines:
         service_lines.append("无 mihomo 进程")
     try:
-        from .verge import collect_scheduler_telemetry
+        from .telemetry import collect_scheduler_telemetry
 
         sched = collect_scheduler_telemetry(paths)
         if sched.get("configured"):

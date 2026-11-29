@@ -56,7 +56,7 @@ def test_record_and_load_rows(tmp_path: Path):
 def test_load_rows_limit(tmp_path: Path):
     paths = default_paths(tmp_path)
     history = probe_history_file(paths)
-    for i in range(10):
+    for _i in range(10):
         record_probe_history(
             history, profile="codex", strategy_name="conservative", group="G",
             url="https://x.com", rounds=1, timeout_ms=1000,
@@ -296,10 +296,21 @@ def test_render_ssrdog_rules_removed(tmp_path: Path):
     assert ssrdog == []
     manual_rules = [r for r in data["rules"] if "AI-MANUAL" in str(r)]
     gemini_rules = [r for r in data["rules"] if "AI-GEMINI" in str(r)]
-    assert len(manual_rules) == 38
+    claude_rules = [r for r in data["rules"] if "AI-CLAUDE" in str(r)]
+    assert len(manual_rules) == 35
     assert len(gemini_rules) == 9
-    # Google / Gemini 规则前移到首条，且排在 PROCESS-NAME,agy 之前
+    assert len(claude_rules) == 4
+    # Google / Gemini 规则前移到首条，且 AI-CLAUDE / 直连规则均排在 PROCESS-NAME,agy 之前
     assert "AI-GEMINI" in str(data["rules"][0])
+    assert data["rules"].index("DOMAIN-SUFFIX,anthropic.com,AI-CLAUDE") < data["rules"].index(
+        "PROCESS-NAME,agy,AI-MANUAL"
+    )
+    assert data["rules"].index("DOMAIN-SUFFIX,pypi.org,DIRECT") < data["rules"].index(
+        "PROCESS-NAME,agy,AI-MANUAL"
+    )
+    assert data["rules"].index("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve") < data["rules"].index(
+        "PROCESS-NAME,agy,AI-MANUAL"
+    )
     groups = _groups_by_name(data)
     assert groups["AI-GEMINI"]["type"] == "fallback"
     # 无韩台欧节点时退回日美新

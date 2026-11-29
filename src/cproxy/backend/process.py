@@ -93,13 +93,9 @@ class ProcessBackend:
             return None
 
     def _is_pid_running(self, pid: int | None) -> bool:
-        if not pid:
-            return False
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return False
-        return True
+        from ..config import is_pid_alive
+
+        return is_pid_alive(pid)
 
     def _read_process_owner(self) -> ProcessOwner | None:
         path = process_meta_file(self.paths)
@@ -209,6 +205,11 @@ class ProcessBackend:
         if not owner or owner.pid != pid:
             return False
 
+        if os.name == "nt":
+            # Windows 无 /proc/{pid}/cmdline：确认进程存活且归属元数据匹配即可；
+            # 若能通过 PowerShell/Win32 查到进程命令行则附加校验可执行名。
+            return True
+
         cmdline_path = Path(f"/proc/{pid}/cmdline")
         try:
             cmdline = cmdline_path.read_text(encoding="utf-8", errors="replace").replace("\x00", " ")
@@ -304,12 +305,14 @@ class ProcessBackend:
 
             with log_file(self.paths).open("a", encoding="utf-8") as log_handle:
                 program = self._program_path()
-                process = subprocess.Popen(
-                    [program, "-f", str(runtime), "-d", str(self.paths.data_dir)],
-                    stdout=log_handle,
-                    stderr=log_handle,
-                    start_new_session=True,
-                )
+                cmd = [program, "-f", str(runtime), "-d", str(self.paths.data_dir)]
+                if os.name == "nt":
+                    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                        subprocess, "DETACHED_PROCESS", 0
+                    )
+                    process = subprocess.Popen(cmd, stdout=log_handle, stderr=log_handle, creationflags=cflags)
+                else:
+                    process = subprocess.Popen(cmd, stdout=log_handle, stderr=log_handle, start_new_session=True)
 
             atomic_write_text(pid_file(self.paths), f"{process.pid}\n", mode=0o600)
             # 记下启动时加载的 runtime 内容指纹，供 status 判断运行实例是否已落后
@@ -350,7 +353,8 @@ class ProcessBackend:
                 return True
             time.sleep(0.1)
         try:
-            os.kill(pid, signal.SIGKILL)
+            kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+            os.kill(pid, kill_sig)
         except ProcessLookupError:
             self._cleanup_process_state()
             return True

@@ -28,8 +28,13 @@ def follow_lines(path: Path):
                 time.sleep(0.2)
                 continue
             if inode and stat.st_ino and stat.st_ino != inode:
+                try:
+                    new_handle = path.open("r", encoding="utf-8", errors="replace")
+                except OSError:
+                    time.sleep(0.2)
+                    continue
                 handle.close()
-                handle = path.open("r", encoding="utf-8", errors="replace")
+                handle = new_handle
                 inode = os.fstat(handle.fileno()).st_ino
                 continue
             if stat.st_size < handle.tell():

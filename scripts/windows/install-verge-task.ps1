@@ -17,6 +17,7 @@ param(
     [int]$MixedPort = 0,
     [string]$VergeDir = "",
     [switch]$SkipPipInstall,
+    [switch]$NoTui,
     [switch]$Uninstall
 )
 
@@ -27,6 +28,7 @@ $env:PYTHONIOENCODING = "utf-8"
 $TaskName = "cproxy-verge-daemon"
 $StartupDir = [Environment]::GetFolderPath("Startup")
 $StartupVbs = Join-Path $StartupDir "$TaskName.vbs"
+$StartupLnk = Join-Path $StartupDir "$TaskName.lnk"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 function Stop-ExistingVergeDaemon {
@@ -50,6 +52,9 @@ if ($Uninstall) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     if (Test-Path $StartupVbs) {
         Remove-Item $StartupVbs -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $StartupLnk) {
+        Remove-Item $StartupLnk -Force -ErrorAction SilentlyContinue
     }
     $PyForUninstall = Get-Command python.exe -ErrorAction SilentlyContinue
     if (-not $PyForUninstall) {
@@ -109,31 +114,50 @@ if (Test-Path $PythonwCandidate) {
     }
 }
 
-# 2. 自动安装 cproxy 包
+# 2. 自动安装 cproxy 包（默认包含 [tui] 与 Linux install.sh 对齐，可用 -NoTui 跳过）
 if (-not $SkipPipInstall -and (Test-Path (Join-Path $RepoRoot "pyproject.toml"))) {
-    Write-Host "==> [1/4] 正在安装 cproxy Python 包..." -ForegroundColor Cyan
-    & $PythonExe -m pip install --upgrade $RepoRoot
+    $InstallSpec = if ($NoTui) { $RepoRoot } else { "${RepoRoot}[tui]" }
+    Write-Host "==> [1/4] 正在安装 cproxy Python 包 ($InstallSpec)..." -ForegroundColor Cyan
+    & $PythonExe -m pip install --upgrade $InstallSpec
     Assert-NativeSuccess "cproxy 安装"
 } else {
     Write-Host "==> [1/4] 跳过 pip 安装，使用现有 cproxy 环境..." -ForegroundColor Cyan
 }
 
-# 3. 一键注入 Clash Verge 全局扩展脚本 + 生成旁路配置
+# 3. 一键注入 Clash Verge 全局扩展脚本 + 生成旁路配置（Secret 通过环境变量传递，避免进进程命令行日志）
 Write-Host "==> [2/4] 正在自动对接 Clash Verge 并注入全局扩展脚本..." -ForegroundColor Cyan
 $InstallArgs = @("-m", "cproxy.cli", "verge", "install")
 if ($Controller) { $InstallArgs += @("--controller", $Controller) }
-if ($Secret) { $InstallArgs += @("--secret", $Secret) }
 if ($MixedPort -gt 0) { $InstallArgs += @("--mixed-port", "$MixedPort") }
 if ($VergeDir) { $InstallArgs += @("--verge-dir", $VergeDir) }
-& $PythonExe @InstallArgs
-Assert-NativeSuccess "Clash Verge 旁路集成"
+$PrevSecretEnv = $env:CPROXY_VERGE_SECRET
+try {
+    if ($Secret) { $env:CPROXY_VERGE_SECRET = $Secret }
+    & $PythonExe @InstallArgs
+    Assert-NativeSuccess "Clash Verge 旁路集成"
+} finally {
+    if ($null -eq $PrevSecretEnv) {
+        Remove-Item Env:CPROXY_VERGE_SECRET -ErrorAction SilentlyContinue
+    } else {
+        $env:CPROXY_VERGE_SECRET = $PrevSecretEnv
+    }
+}
 
 # 4. 注册开机自启并立即拉起后台无窗口守护进程
 Write-Host "==> [3/4] 正在注册后台常驻守护进程 ($TaskName)..." -ForegroundColor Cyan
 Stop-ExistingVergeDaemon
 $DaemonExe = Join-Path $PythonDir "cproxy-daemon.exe"
 try {
-    Copy-Item -Path $PythonwExe -Destination $DaemonExe -Force -ErrorAction Stop
+    # 对比哈希确保 Python 升级后不会遗留旧 DLL 绑定的失效副本
+    $NeedCopy = -not (Test-Path $DaemonExe)
+    if (-not $NeedCopy) {
+        $SrcHash = (Get-FileHash -Algorithm SHA256 -Path $PythonwExe).Hash
+        $DstHash = (Get-FileHash -Algorithm SHA256 -Path $DaemonExe).Hash
+        $NeedCopy = ($SrcHash -ne $DstHash)
+    }
+    if ($NeedCopy) {
+        Copy-Item -Path $PythonwExe -Destination $DaemonExe -Force -ErrorAction Stop
+    }
 } catch [System.UnauthorizedAccessException] {
     Write-Warning "无权写入 $PythonDir，将直接使用 $PythonwExe 运行后台守护进程。"
     $DaemonExe = $PythonwExe
@@ -162,16 +186,24 @@ try {
     if (Test-Path $StartupVbs) {
         Remove-Item $StartupVbs -Force -ErrorAction SilentlyContinue
     }
+    if (Test-Path $StartupLnk) {
+        Remove-Item $StartupLnk -Force -ErrorAction SilentlyContinue
+    }
     Write-Host "    已注册并启动 Windows 计划任务: $TaskName" -ForegroundColor Green
 } catch {
-    # 非管理员权限下若计划任务受限，自动回退到用户 Startup 启动文件夹 + 立即后台拉起
-    $VbsContent = @"
-Set WshShell = CreateObject("WScript.Shell")
-WshShell.Run """$DaemonExe"" -m cproxy.cli verge daemon", 0, False
-"@
-    Set-Content -Path $StartupVbs -Value $VbsContent -Encoding Unicode
+    # 非管理员权限下回退到用户 Startup 原生快捷方式 (.lnk)，避免依赖 Win11 24H2+ 逐步弃用的 VBScript (.vbs)
+    if (Test-Path $StartupVbs) {
+        Remove-Item $StartupVbs -Force -ErrorAction SilentlyContinue
+    }
+    $WshShell = New-Object -ComObject WScript.Shell
+    $Shortcut = $WshShell.CreateShortcut($StartupLnk)
+    $Shortcut.TargetPath = $DaemonExe
+    $Shortcut.Arguments = "-m cproxy.cli verge daemon"
+    $Shortcut.WorkingDirectory = $PythonDir
+    $Shortcut.WindowStyle = 7
+    $Shortcut.Save()
     Start-Process -FilePath $DaemonExe -ArgumentList "-m cproxy.cli verge daemon" -WindowStyle Hidden
-    Write-Host "    已写入用户登录自启脚本并拉起后台守护进程: $StartupVbs" -ForegroundColor Green
+    Write-Host "    已写入用户登录自启快捷方式并拉起后台守护进程: $StartupLnk" -ForegroundColor Green
 }
 
 # 5. 执行一次初始状态检查与调度健康核验

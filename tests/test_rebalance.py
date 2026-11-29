@@ -268,7 +268,7 @@ def test_rebalance_marks_runtime_applied_and_switches_unstable_current(tmp_path,
 
     report = RebalanceService(paths).rebalance()
     assert report.hot_reloaded is True
-    assert reloaded == ["/tmp/ignored-runtime.yaml"]
+    assert [Path(p) for p in reloaded] == [Path("/tmp/ignored-runtime.yaml")]
     assert applied == [Path("/tmp/ignored-runtime.yaml")]
     assert report.switched_to == "stable"
     assert switched == [("AI-MANUAL", "stable")]

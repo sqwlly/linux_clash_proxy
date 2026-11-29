@@ -1,0 +1,305 @@
+"""Regression tests for the P0–P3 security, routing, AI-CLAUDE parity, concurrency, and Windows fixes."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from cproxy.ai_registry import (
+    AI_EGRESS_GROUPS,
+    AI_MANAGED_GROUPS,
+    default_group_for_profile,
+    should_prefer_non_iepl,
+)
+from cproxy.backend.models import ProxyGroup
+from cproxy.completion import _candidates
+from cproxy.config import (
+    advisory_file_lock,
+    ai_claude_order_file,
+    config_file,
+    default_paths,
+)
+from cproxy.interactive import _windows_read_key
+from cproxy.output import build_root_parser
+from cproxy.services import bundle as bundle_mod
+from cproxy.services import flush as flush_mod
+from cproxy.services import h2_keepalive as h2_mod
+from cproxy.services import prompt as prompt_mod
+from cproxy.services import refresh as refresh_mod
+from cproxy.services import traffic as traffic_mod
+from cproxy.services import verge as verge_mod
+
+
+def _make_paths(tmp_path: Path):
+    paths = default_paths(tmp_path)
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    paths.data_dir.mkdir(parents=True, exist_ok=True)
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
+    return paths
+
+
+def test_render_verge_script_prevents_multipass_js_injection(tmp_path: Path):
+    paths = _make_paths(tmp_path)
+    poisoned = "const AI_MANUAL_PREFER = [];\u2028alert(1)"
+    config_file(paths).write_text(
+        yaml.safe_dump(
+            {
+                "ai-gemini-prefer": [poisoned],
+                "ai-manual-prefer": ["US-01"],
+                "ai-claude-prefer": ["SG-01"],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+
+    rendered = verge_mod.render_verge_preprocess_script(paths)
+    # Second replacement pass must NOT match inside the JSON string of AI_GEMINI_PREFER
+    assert "\\u2028" in rendered
+    assert 'const AI_MANUAL_PREFER = ["US-01"];' in rendered
+    assert 'const AI_CLAUDE_PREFER = ["SG-01"];' in rendered
+    # Only one top-level declaration of AI_MANUAL_PREFER at line start
+    decl_lines = [line for line in rendered.splitlines() if line.startswith("const AI_MANUAL_PREFER =")]
+    assert len(decl_lines) == 1
+
+
+def test_verge_safe_profile_subpath_blocks_traversal(tmp_path: Path):
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    assert verge_mod._safe_profile_subpath(profiles_dir, "../evil.js") is None
+    assert verge_mod._safe_profile_subpath(profiles_dir, "/etc/passwd") is None
+    assert verge_mod._safe_profile_subpath(profiles_dir, "a/../../evil.js") is None
+    safe = verge_mod._safe_profile_subpath(profiles_dir, "Script.js")
+    assert safe == (profiles_dir / "Script.js").resolve()
+
+
+def test_subscription_strip_keys_and_redirect_ssrf():
+    for key in (
+        "ai-claude-api-url",
+        "verge-mode",
+        "verge-dir",
+        "external-controller-cors",
+        "tls",
+        "ai-gemini-prefer",
+        "ai-manual-prefer",
+        "ai-claude-prefer",
+    ):
+        assert key in refresh_mod.SUBSCRIPTION_STRIP_KEYS
+
+    handler = refresh_mod._SafeSubscriptionRedirectHandler(allow_local=False)
+    from urllib.request import Request
+
+    req = Request("https://public.example.com/sub")
+    with pytest.raises(ValueError):
+        handler.redirect_request(req, None, 302, "Found", {}, "file:///etc/passwd")
+    with pytest.raises(ValueError):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1:9090/configs")
+    with pytest.raises(ValueError):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://169.254.169.254/latest/meta-data/")
+
+
+def test_bundle_import_rejects_local_webhook_and_preserves_claude_order(tmp_path: Path):
+    src = _make_paths(tmp_path / "src")
+    dst = _make_paths(tmp_path / "dst")
+    config_file(src).write_text("mixed-port: 7890\n", encoding="utf-8")
+    ai_claude_order_file(src).write_text(json.dumps(["JP-01", "SG-01"]), encoding="utf-8")
+
+    exported = bundle_mod.export_bundle(src)
+    assert exported["ai_claude_order"] == ["JP-01", "SG-01"]
+
+    bad_bundle = tmp_path / "bad-bundle.json"
+    exported["notify"] = {"webhook_url": "http://127.0.0.1:8080/hook", "events": ["switch"]}
+    bad_bundle.write_text(json.dumps(exported, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="本机|内网"):
+        bundle_mod.import_bundle(dst, bad_bundle)
+
+    exported.pop("notify")
+    ok_bundle = tmp_path / "ok-bundle.json"
+    ok_bundle.write_text(json.dumps(exported, ensure_ascii=False), encoding="utf-8")
+    summary = bundle_mod.import_bundle(dst, ok_bundle)
+    assert summary["orders_restored"] is True
+    assert json.loads(ai_claude_order_file(dst).read_text(encoding="utf-8")) == ["JP-01", "SG-01"]
+
+
+def test_h2_keepalive_rejects_non_allowlisted_connect_and_has_ca_name_constraints(tmp_path: Path):
+    # 1. Verify CA certificate carries critical NameConstraints limiting to AI domains
+    from cryptography import x509
+
+    tls_dir = tmp_path / "tls"
+    ca_crt, _leaf_crt, _leaf_key, _ = h2_mod.ensure_local_ca_and_leaf_cert(tls_dir, install_system_trust=False)
+    ca_cert = x509.load_pem_x509_certificate(ca_crt.read_bytes())
+    nc_ext = ca_cert.extensions.get_extension_for_class(x509.NameConstraints)
+    assert nc_ext.critical is True
+    permitted = {name.value for name in (nc_ext.value.permitted_subtrees or [])}
+    assert set(h2_mod.CA_PERMITTED_DNS_SUBTREES).issubset(permitted)
+
+    # 2. Verify CONNECT to non-allowlisted host or non-443 port returns 403 Forbidden
+    async def _check_connect_acl() -> None:
+        proxy = h2_mod.H2KeepaliveProxy(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            upstream_host="127.0.0.1",
+            upstream_port=1,
+            tls_dir=tls_dir,
+            install_system_trust=False,
+        )
+        server = await asyncio.start_server(proxy.handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            for req in (
+                b"CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n",
+                b"CONNECT api.anthropic.com:8443 HTTP/1.1\r\nHost: api.anthropic.com:8443\r\n\r\n",
+            ):
+                r, w = await asyncio.open_connection("127.0.0.1", port)
+                w.write(req)
+                await w.drain()
+                resp = await asyncio.wait_for(r.read(256), timeout=3.0)
+                w.close()
+                await w.wait_closed()
+                assert resp.startswith(b"HTTP/1.1 403 Forbidden")
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_check_connect_acl())
+
+
+def test_ai_claude_registry_cli_defaults_completion_flush_traffic_and_prompt(tmp_path: Path, monkeypatch):
+    # Registry & CLI defaults
+    assert "AI-CLAUDE" in AI_EGRESS_GROUPS
+    assert "AI-CLAUDE" in AI_MANAGED_GROUPS
+    assert default_group_for_profile("claude") == "AI-CLAUDE"
+    assert default_group_for_profile("gemini") == "AI-GEMINI"
+    assert default_group_for_profile("codex") == "AI-MANUAL"
+    assert should_prefer_non_iepl("AI-CLAUDE", "codex") is True
+    assert should_prefer_non_iepl("AI-MANUAL", "claude") is True
+    assert should_prefer_non_iepl("Proxy", "general") is False
+
+    parser = build_root_parser()
+    assert parser.parse_args(["ai-use", "claude"]).group is None
+    assert parser.parse_args(["shadow-probe", "claude"]).group is None
+
+    # Completion includes AI-CLAUDE and claude/gemini/ai flush targets
+    paths = _make_paths(tmp_path)
+    assert "claude" in _candidates(paths, ["cproxy", "flush", ""], 2)
+    assert "gemini" in _candidates(paths, ["cproxy", "flush", ""], 2)
+
+    # Traffic attributes api.anthropic.com keepalive to claude
+    assert (
+        traffic_mod._conn_process(
+            {"metadata": {"host": "api.anthropic.com", "process": "python3"}, "chains": ["H2-KEEPALIVE", "AI-CLAUDE"]}
+        )
+        == "claude"
+    )
+
+    # Flush includes AI-CLAUDE
+    assert "AI-CLAUDE" in flush_mod.AI_MANAGED_GROUPS
+
+    # Prompt includes claude_node when present
+    monkeypatch.setattr("cproxy.services.prompt.ProcessBackend.is_running", lambda self: True)
+    monkeypatch.setattr(
+        "cproxy.services.prompt.APIBackend.get_groups",
+        lambda self, **kw: {
+            "AI-MANUAL": ProxyGroup("AI-MANUAL", "Fallback", "🇺🇸美国 01", ["🇺🇸美国 01"]),
+            "AI-CLAUDE": ProxyGroup("AI-CLAUDE", "Fallback", "🇸🇬新加坡 01", ["🇸🇬新加坡 01"]),
+            "🇺🇸美国 01": ProxyGroup("🇺🇸美国 01", "VLESS", "-", []),
+            "🇸🇬新加坡 01": ProxyGroup("🇸🇬新加坡 01", "VLESS", "-", []),
+        },
+    )
+    snap = prompt_mod.collect_prompt_snapshot(paths)
+    assert snap.claude_compact == "🇸🇬狮城01"
+    assert "Cld:🇸🇬狮城01" in prompt_mod.format_prompt(snap, "full")
+    assert "\t🇸🇬狮城01" in prompt_mod.format_prompt(snap, raw=True)
+
+    # Refresh prune removes stale AI-CLAUDE order entries
+    ai_claude_order_file(paths).write_text(json.dumps(["Alive-1", "Gone-2"]), encoding="utf-8")
+    refresh_mod._prune_stale_ai_state(paths, {"proxies": [{"name": "Alive-1"}]})
+    assert json.loads(ai_claude_order_file(paths).read_text(encoding="utf-8")) == ["Alive-1"]
+
+
+def test_advisory_file_lock_blocks_concurrent_holder(tmp_path: Path):
+    lock_file = tmp_path / "test.lock"
+    with advisory_file_lock(lock_file, timeout=1.0):
+        # On Windows msvcrt locks per-file-descriptor (same process second open blocks);
+        # on POSIX flock locks per-open-file-description (second open also blocks).
+        with pytest.raises(BlockingIOError):
+            with advisory_file_lock(lock_file, nonblocking=True):
+                pass
+
+
+def test_windows_read_key_maps_arrows_and_special_keys(monkeypatch):
+    from cproxy import interactive as interactive_mod
+
+    keys = iter(["\xe0", "H", "\xe0", "P", "\x00", "G", "\xe0", "O", "\x08", "\x1b", "a"])
+    fake_msvcrt = SimpleNamespace(getwch=lambda: next(keys))
+    monkeypatch.setattr(interactive_mod.sys, "platform", "win32")
+    monkeypatch.setattr(interactive_mod, "msvcrt", fake_msvcrt, raising=False)
+    read = _windows_read_key()
+
+    assert read() == "\x1b[A"  # Up
+    assert read() == "\x1b[B"  # Down
+    assert read() == "\x1b[H"  # Home
+    assert read() == "\x1b[F"  # End
+    assert read() == "\x08"  # Backspace (handled in _BACKSPACE_KEYS)
+    assert read() == "\x1b"  # Escape
+    assert read() == "a"
+
+
+def test_api_backend_keepalive_reuses_tcp_connection_and_rejects_pipe(tmp_path: Path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from cproxy.backend.api import APIBackend, APIUnavailableError
+
+    paths = _make_paths(tmp_path)
+
+    # 1. Fail-closed on external-controller-pipe
+    config_file(paths).write_text("external-controller-pipe: //./pipe/mihomo\n", encoding="utf-8")
+    with pytest.raises(APIUnavailableError, match="external-controller-pipe"):
+        APIBackend(paths).controller_url()
+
+    # 2. Live HTTP/1.1 Keep-Alive server proves multiple requests reuse the same TCP connection
+    accepted_peers: set[tuple[str, int]] = set()
+    req_count = 0
+
+    class _KeepAliveHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            nonlocal req_count
+            req_count += 1
+            accepted_peers.add(self.client_address)
+            body = b'{"version":"1.19.0"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveHandler)
+    port = server.server_address[1]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        config_file(paths).write_text(f"external-controller: 127.0.0.1:{port}\n", encoding="utf-8")
+        api = APIBackend(paths)
+        try:
+            for _ in range(5):
+                assert api.version() == {"version": "1.19.0"}
+            assert req_count == 5
+            assert len(accepted_peers) == 1
+        finally:
+            api.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

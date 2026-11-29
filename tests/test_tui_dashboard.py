@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
+pytest.importorskip("textual")
+
 from textual.app import App, ComposeResult
 from textual.widget import Widget
 from textual.widgets import Label, TabbedContent, TabPane

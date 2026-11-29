@@ -7,5 +7,6 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/local/bin/cproxy ai-watch
 TimeoutStartSec=60s
+UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes

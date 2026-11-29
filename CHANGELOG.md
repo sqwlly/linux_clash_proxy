@@ -2,24 +2,32 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.2.0] - 2026-11-29
 
 ### 新增
 
+- **`AI-CLAUDE` 独立出口与全链路对齐**：为 Anthropic / Claude Code 建立独立合规出口 `AI-CLAUDE`（覆盖 `api.anthropic.com`、`claude.ai`、`claude.com`、`claudeusercontent.com`、`platform.claude.com`，严格排除香港，支持 403/地区风控 12h 隔离）；抽离单一权威注册表 `src/cproxy/ai_registry.py`，补齐 `ai-use claude` / `shadow-probe claude` 默认分组、`flush` / `completion` / `traffic` / `bundle` / `prompt` / `refresh` / `output` 对 `AI-CLAUDE` 的完整支持
+- **本地 `:7895` HTTP/2 & WebSocket PING 保活网关（`cproxy h2-keepalive`）**：面向 Cloud Code / ChatGPT Codex / Claude 提供防静默断流保活与 `utls` Chrome TLS 指纹透传；默认 `--upstream-port` 自动读取 `config.yaml` 的 `mixed-port`（回退 `7890`）；Root CA 施加 critical X.509 `NameConstraints` 限定仅签发 4 组 AI 域名，并限制 `CONNECT` 仅放行白名单主机 `:443`
+- **Windows + Clash Verge (Rev) 旁路模式（`cproxy verge`）**：自动发现 Verge 控制器配置、单次行锚定注入并热重载全局扩展脚本 `clash-verge-script.js`、常驻守护进程 `cproxy verge daemon`（单实例建议锁、心跳遥测、3s 连接采样、自动同步用户在 Verge GUI 手动点选的 AI 节点到 `ai-*-prefer`）；一键脚本 `scripts/windows/install-verge-task.ps1` 支持 `CPROXY_VERGE_SECRET` 环境变量、默认安装 `[tui]`、SHA-256 同步 `cproxy-daemon.exe` 并改用原生 `.lnk` 启动项替代弃用的 `.vbs`
+- **日常运维命令补齐**：新增 `cproxy why`（规则命中追踪）、`cproxy ban` / `unban`（节点屏蔽）、`cproxy rule`（自定义置顶规则）、`cproxy flush`（分裂/陈旧长连接精准清理）、`cproxy benchmark`（机场订阅健康度评分卡）、`cproxy export` / `import`（配置与策略 Bundle 迁移）、`cproxy notify`（Webhook/桌面告警）、`cproxy prompt`（Shell/tmux 状态提示片段）与 `cproxy ip-check`（出口 IP 纯净度检测）
+- **Windows 原生交互与运行时指标**：`cproxy switch` / `rollback` 在 Windows 控制台支持 `msvcrt.getwch()` 逐键读取与 Virtual Terminal ANSI 渲染；`backend/runtime_metrics.py` 通过 `ctypes` 采集 Windows 进程运行时间与工作集内存；CI 新增 `windows-latest`、Python 3.11–3.13 矩阵、无 TUI 烟测、`shellcheck` 与 `tests/clash_verge_script_test.mjs` Node.js 单元测试
 - `AI-MANUAL` 稳定性兜底：组类型由 `select` 改为 `fallback`（故障转移），手动固定的节点挂掉后 mihomo 自动切到下一个存活节点；候选列表按「`ai-manual-prefer` 钉选 → 实测稳定度序 → 静态地区」三级排序
-- `cproxy ai-rebalance`：多轮探测 `AI-MANUAL` 全部叶子，按 `rank_key`（成功↑/失败↓/最大延迟↓/平均延迟↓/抖动↓/历史惩罚↓）实测稳定度重排并持久化到 `ai-manual-order.json`，随后重渲染并热重载；配套 `cproxy-ai-rebalance.timer`（30 分钟周期）自动驱动
+- `cproxy ai-rebalance`：多轮探测 `AI-MANUAL` / `AI-GEMINI` / `AI-CLAUDE` 全部叶子，按 `rank_key` 实测稳定度重排并持久化到 `ai-*-order.json`，随后重渲染并热重载；配套 `cproxy-ai-rebalance.timer`（30 分钟周期）自动驱动
 - 实时网速监控：TUI 仪表盘「实时流量」卡片升级为「实时网速」（下载/上传显示瞬时速率，新增累计量行，连接数不变），并新增 `cproxy speed` 命令（一次性测速 + `--watch` 持续刷新 + `--interval` + `--raw`）；复用 mihomo `/connections` 全局累计计数器做差分，重启归零自动钳位
-- AI 出口快速自愈看门狗：新增 `cproxy ai-watch`（配套 `cproxy-ai-watch.timer`，20 秒周期），对当前 codex/Gemini 出口做**语义探测**——识别 Gemini 的「location not supported」地区门禁（此前 4xx 一律判 ok，测不出「节点通但 AI 用不了」）——连续 2 次语义失败即切到下一个好节点，10 分钟冷却期抗抖，状态持久化到 `ai-watch.json`
+- AI 出口快速自愈看门狗：新增 `cproxy ai-watch`（配套 `cproxy-ai-watch.timer`，20 秒周期），对当前活跃 AI 出口做**语义探测**（识别 Gemini 地区门禁与 Claude 403 风控），连续 2 次语义失败即切到下一个好节点，10 分钟冷却期抗抖，状态持久化到 `ai-watch.json`
 
 ### 移除
 
 - **legacy `proxy.sh` 工作流退役（breaking）**：4 周观察期已到期且无 P0/P1，执行退役阶段 3。仓库侧删除 `proxy.sh`、`update_config.sh`、`scripts/install-system-commands.sh`、6 个 legacy helper 脚本、10 个 legacy systemd 文件与 19 个测试；`systemd/install-systemd.sh` 与 `scripts/install.sh` 的 `--with-legacy` 分支一并移除（其非 legacy 能力 `--with-cproxy-alias` 随之失去）。系统侧同步清理：6 个已安装单元、`clash-proxy`/`clash-proxy-update`/`cproxy-update` 三个 PATH wrapper、`/usr/local/lib/clash-proxy/` payload、`/etc/default/clash-proxy-command*` 与 legacy logrotate 配置及其 cron 行（备份 `/root/legacy-system-backup-20261017.tar.gz`）。**不受影响**：活跃的 `clash-proxy-traffic-collector.{service,timer}`、`/etc/logrotate.d/cproxy`、`systemd-user/*` 与全部 cproxy 命令
+- **冗余依赖与死代码清理**：从 `pyproject.toml` 与 `scripts/install.sh` 移除 4 个已不再使用的强制依赖（`requests`、`tqdm`、`urllib3`、`idna`）；删除未被引用的 `src/cproxy/runtime_state.py`、`src/cproxy/api.py` 冗余包装函数、旧规则集（`Bahamut`/`DMM`/`SteamCN`/`YouTube`）及重复的 `scripts/clash-verge-script.js`（统一以 `src/cproxy/data/verge/clash-verge-script.js` 为唯一真源）；将 `ChinaMax.yml` 迁入 `src/cproxy/data/ruleset/ChinaMax.yml` 随 wheel 打包
 
 ### 改进
 
+- **架构解耦与连接池优化**：`APIBackend` 实现线程安全的 HTTP/1.1 Keep-Alive 连接池、控制器配置元数据缓存及 `external-controller-pipe` fail-closed 拦截；拆出 `services/ai_prefer.py`、`services/telemetry.py`、`cli_commands.py`、`services/h2_certs.py`、`services/ai_watch_proc.py`，消除核心后端对 `verge.py` 的反向依赖并将 `cli.py:run()` 重构为清晰命令分发器；Ruff Lint 规则扩展至 `E/F/W/I/B/UP`
+- **安全、并发与可观测性加固**：修复 `render_verge_preprocess_script` 多轮替换 JS 注入与 `profiles.yaml` 路径穿越；扩展 `SUBSCRIPTION_STRIP_KEYS` 并拦截订阅下载重定向 SSRF；`import_bundle` 拒绝本地/内网 webhook；跨平台 `advisory_file_lock`（`flock`/`msvcrt.locking`）保护 `ai-*-order.json`、`ai-watch.json`、`ai-prefer-sync.json` 与 `verge-daemon.json`；`traffic.py` 写入改为 `BEGIN IMMEDIATE` 事务与 `MAX()` 去重；`h2_keepalive.py` 补齐空闲超时、最大并发数（256）、ALPN 失配 `GOAWAY(HTTP_1_1_REQUIRED)`、H1→H2 流控锁释放与响应头 CRLF 清洗；systemd 单元统一补齐 `UMask=0077` 与沙箱隔离；GA 验签脚本新增 tar 成员路径/链接穿越校验
 - CI 的 Lint 步骤从 `ruff check src/` 扩到 `src/ tests/`，并清掉 `tests/` 下积压的 42 项（6 条超长行、4 处 `l` 歧义变量名、import 顺序与未用导入等）；`tests/*` 整体豁免 E402——测试必须在 `import cproxy` 之前把仓库 `src/` 插进 `sys.path`，那几个 import 不在文件顶部是结构使然
 - `cproxy ai-status` 人读面板改为**表格式**：三条出口合成一张表（角色/池/当前节点/延迟/状态），连通性、候选池各一张；带 `│`/`─` 行列分隔线（表头下**与每行之间**都有横线；边框浅色以免压过内容），列宽按内容对齐，区块标题下不再叠分隔线（表框顶边即分隔）。探测详情列只在有失败时出现（全通过时它白占宽度），候选池的「类型」区分 `自动池`/`区域组`/`直连池`
-- AI 探测预算分两档，因为代价不对称：**面板**（`ai-status` / TUI 即时探测）收紧到 `3s × 1 次重试`（原 `8s × 2`），实测从 9~19s 降到 5~8s；**看门狗**（`ai_target_verdict`）维持 `8s × 2` 的耐心不变——它判的是「该不该换节点」，一次误判会触发真实切换，代价远高于多等几秒。两档各有测试锁定，防止有人把面板的提速顺手搬到看门狗上
+- AI 探测预算分两档，因为代价不对称：**面板**（`ai-status` / TUI 即时探测）收紧到 `3s × 1 次重试`，实测从 9~19s 降到 5~8s；**看门狗**（`ai_target_verdict`）维持 `5s × 2` 的耐心——它判的是「该不该换节点」，一次误判会触发真实切换，代价远高于多等几秒。两档各有测试锁定，防止有人把面板的提速顺手搬到看门狗上
 - AI 出口解析收敛为单一实现（`backend.runtime.resolve_ai_route`），CLI 与 TUI 共用：TUI 仪表盘与 AI 路由面板此前各有一份独立解析、且都直读**组自身**的 `delay`/`alive`，而 `AI-MANUAL`/`AI-GEMINI` 是 fixed fallback（mihomo 不做健康检查、`history` 恒空），于是延迟永远显示 `─`、健康永远 `?`；现在与 CLI 面板同样下钻到出口节点取真实值，节点名也统一走 `normalize_name`。顺带修掉手动模式下「备用」的映射口径——它应按**出口节点地区**取另一侧，此前 CLI 传池组名，钉在美国节点时会把备用算成它自己所在的 `AI-US`
 - `cproxy ai-status` 输出重构：修掉兜底模式下「出口显示为 `-`」的解析失真——旧实现假定 `AI-MANUAL` 的 `now` 一定是 AI-* 组名，而它现在是一个**真实节点**，于是拿节点名去查组表、取到无 `now` 的节点条目、打出空出口与空叶子。现统一沿 `now` 下钻到真实出口节点（解析逻辑下沉到 `backend.runtime`，与 `incident` 共用），fixed fallback 组（`AI-MANUAL`/`AI-GEMINI`）的延迟回退到出口节点自身 history，`--raw` 不再打出 `delay=None`；版面按「出口」重组为「摘要 / 连通性 / 候选池」三区块，节点名统一走 `normalize_name`（消除同一节点两种写法），「候选池」明确标注 `AI-AUTO` 是自动池指针而非真实出口，且该区块只讲拓扑（有哪些池 / 各多少候选 / 当前指向谁）**不再列延迟**——延迟属于「出口健康」，由摘要三条出口行按各池组自身健康检查给出（那正是 mihomo 做故障转移决策的依据）；此前候选池按各组自己的 tester 另列一遍，同一节点会与摘要出现两个口径的数（如「出口 … 654ms」与「AI-SG … 未测得」同屏互相打架）；`--json` 契约不变（`schema_version` 1、17 键全保留）
 - `cproxy switch` 放行 `fallback` 组手动指定：mihomo 尊重手动选择直到节点挂，`AI-MANUAL` 与 `AI-AUTO` 均可在 fallback 下切换（顺带修掉 TUI「切换美/新」在自动模式被类型守卫拦下的隐患）

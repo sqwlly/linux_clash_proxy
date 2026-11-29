@@ -41,8 +41,11 @@ def _stderr_color_enabled() -> bool:
 
 def _terminal_columns(stream: object) -> int:
     try:
-        return os.get_terminal_size(getattr(stream, "fileno")()).columns
-    except (OSError, ValueError, AttributeError):
+        fileno_fn = getattr(stream, "fileno", None)
+        if not callable(fileno_fn):
+            return 80
+        return os.get_terminal_size(int(fileno_fn())).columns
+    except (OSError, ValueError, AttributeError, TypeError):
         return 80
 
 
@@ -123,7 +126,7 @@ class Spinner:
         self._started = time.monotonic()
         self._drew = False
 
-    def __enter__(self) -> "Spinner":
+    def __enter__(self) -> Spinner:
         if self._live:
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()

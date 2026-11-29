@@ -12,21 +12,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..ai_registry import AI_MANAGED_GROUPS
 from ..audit import write_audit_event
 from ..backend.api import APIBackend
-from ..backend.runtime import (
-    AI_GEMINI_GROUP,
-    AI_MANUAL_GROUP,
-    AI_SG_GROUP,
-    AI_US_GROUP,
-    resolve_ai_leaf,
-)
+from ..backend.runtime import resolve_ai_leaf
 from ..config import AppPaths
 from ..names import resolve_group_alias
 from .ops import _process_basename
 from .query import QueryService
 
-AI_MANAGED_GROUPS = (AI_MANUAL_GROUP, AI_GEMINI_GROUP, AI_US_GROUP, AI_SG_GROUP)
 _GROUP_TYPES = frozenset({"selector", "select", "fallback", "url-test", "urltest", "load-balance", "loadbalance"})
 # 这些名称既是常用 CLI 进程名又出现在 GROUP_ALIASES 中，flush 场景下优先按进程过滤，避免误杀整组其他客户端
 _PROCESS_PRIORITY_TARGETS = frozenset({"claude", "codex"})
@@ -118,7 +112,8 @@ def flush_connections(
         mode = "group"
         effective_target = exact_group_lower[target_lower]
     elif target_lower in _PROCESS_PRIORITY_TARGETS or (
-        target_lower in active_procs and target_lower not in {"ai", "gemini", "default", "global", "auto", "us", "sg"}
+        target_lower in active_procs
+        and target_lower not in {"ai", "gemini", "anthropic", "default", "global", "auto", "us", "sg"}
     ):
         mode = "filter"
         effective_target = target_lower

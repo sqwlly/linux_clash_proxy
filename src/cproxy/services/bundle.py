@@ -12,8 +12,6 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +22,7 @@ import yaml
 from .. import __version__
 from ..config import (
     AppPaths,
+    ai_claude_order_file,
     ai_gemini_order_file,
     ai_manual_order_file,
     config_file,
@@ -55,23 +54,9 @@ _VALID_RULE_TYPES = frozenset(RULE_TYPE_ALIASES.values())
 
 
 def _atomic_write_private(path: Path, content: str, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        if os.name != "nt":
-            os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fd = -1
-            fh.write(content)
-        if os.name != "nt":
-            os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except BaseException:
-        if fd >= 0:
-            os.close(fd)
-        tmp_path.unlink(missing_ok=True)
-        raise
+    from ..config import atomic_write_text
+
+    atomic_write_text(path, content, mode=mode)
 
 
 def _contains_redacted_sentinel(value: Any) -> bool:
@@ -88,11 +73,26 @@ def _is_redacted_webhook(url: str) -> bool:
     return "[REDACTED]" in url or "***" in url or "?..." in url
 
 
-def _validate_http_url(url: str, field_name: str) -> str:
+def _is_local_or_private_host(hostname: str) -> bool:
+    import ipaddress
+
+    clean = hostname.strip().strip("[]").lower().rstrip(".")
+    if not clean or clean in {"localhost", "localhost.localdomain"} or clean.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_unspecified
+
+
+def _validate_http_url(url: str, field_name: str, *, reject_local: bool = False) -> str:
     cleaned = str(url or "").strip()
     parsed = urlparse(cleaned)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"错误: {field_name} 必须使用 http/https 协议且包含合法主机名")
+    if reject_local and _is_local_or_private_host(parsed.hostname):
+        raise ValueError(f"错误: {field_name} 不允许指向本机或内网地址")
     return cleaned
 
 
@@ -133,6 +133,7 @@ def export_bundle(paths: AppPaths, *, redact: bool = False) -> dict[str, Any]:
         "notify": notify_cfg.to_dict(redact=redact),
         "ai_manual_order": _read_json_list(ai_manual_order_file(paths)),
         "ai_gemini_order": _read_json_list(ai_gemini_order_file(paths)),
+        "ai_claude_order": _read_json_list(ai_claude_order_file(paths)),
     }
     return bundle
 
@@ -216,7 +217,7 @@ def import_bundle(
         w_url = str(raw_notify.get("webhook_url") or "").strip()
         desktop = bool(raw_notify.get("desktop", False))
         if w_url and not _is_redacted_webhook(w_url):
-            validated_notify_url = _validate_http_url(w_url, "notify.webhook_url")
+            validated_notify_url = _validate_http_url(w_url, "notify.webhook_url", reject_local=True)
         if validated_notify_url is not None or desktop:
             notify_desktop = desktop
 
@@ -320,11 +321,15 @@ def import_bundle(
     # 5. 导入稳定度排序
     m_order = data.get("ai_manual_order")
     g_order = data.get("ai_gemini_order")
+    c_order = data.get("ai_claude_order")
     if isinstance(m_order, list) and m_order:
         _write_json_list(ai_manual_order_file(paths), [str(x) for x in m_order if x])
         stats["orders_restored"] = True
     if isinstance(g_order, list) and g_order:
         _write_json_list(ai_gemini_order_file(paths), [str(x) for x in g_order if x])
+        stats["orders_restored"] = True
+    if isinstance(c_order, list) and c_order:
+        _write_json_list(ai_claude_order_file(paths), [str(x) for x in c_order if x])
         stats["orders_restored"] = True
 
     return stats

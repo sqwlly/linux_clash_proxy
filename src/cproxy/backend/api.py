@@ -1,17 +1,30 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import ssl
+import threading
+import time
 from datetime import datetime
 from importlib import import_module
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlparse
-from urllib.request import BaseHandler, HTTPSHandler, OpenerDirector, ProxyHandler, Request, build_opener
+from urllib.request import (
+    BaseHandler,
+    HTTPHandler,
+    HTTPSHandler,
+    OpenerDirector,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
+from urllib.response import addinfourl
 
-from ..config import AppPaths, read_config
+from ..config import AppPaths, config_file, read_config
 from ..services.nodelist import match_region
 from .models import ProxyGroup
 
@@ -163,12 +176,196 @@ def _restore_selector_targets(
     return None, None
 
 
+_POOL_MAX_PER_HOST = 8
+_POOL_IDLE_TTL_SECONDS = 30.0
+_STALE_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    ConnectionResetError,
+    BrokenPipeError,
+)
+
+
+class _KeepAliveConnectionPool:
+    """线程安全的轻量 HTTP/1.1 Keep-Alive 连接池，避免 urllib 默认 Connection: close 频繁建连。"""
+
+    def __init__(self, *, max_per_host: int = _POOL_MAX_PER_HOST, idle_ttl: float = _POOL_IDLE_TTL_SECONDS) -> None:
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[str, str, int, int], list[tuple[http.client.HTTPConnection, float]]] = {}
+        self._max_per_host = max_per_host
+        self._idle_ttl = idle_ttl
+
+    def acquire(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout: float | None,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port, id(ssl_context) if ssl_context is not None else 0)
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._idle.get(key)
+            while bucket:
+                conn, ts = bucket.pop()
+                if now - ts > self._idle_ttl or conn.sock is None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
+                if timeout is not None:
+                    conn.timeout = timeout
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        continue
+                return conn, True
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_context)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        return conn, False
+
+    def release(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        conn: http.client.HTTPConnection,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        if conn.sock is None:
+            return
+        key = (scheme, host, port, id(ssl_context) if ssl_context is not None else 0)
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) >= self._max_per_host:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return
+            bucket.append((conn, now))
+
+    def close_all(self) -> None:
+        with self._lock:
+            buckets = list(self._idle.values())
+            self._idle.clear()
+        for bucket in buckets:
+            for conn, _ in bucket:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def _pooled_open(
+    pool: _KeepAliveConnectionPool,
+    req: Request,
+    *,
+    scheme: str,
+    ssl_context: ssl.SSLContext | None = None,
+) -> addinfourl:
+    parsed = urlparse(req.full_url)
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError(f"invalid request URL: {req.full_url}")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+
+    headers = dict(req.header_items())
+    # 确保使用 Keep-Alive，覆盖 urllib 默认添加的 Connection: close
+    headers = {k: v for k, v in headers.items() if k.lower() != "connection"}
+    headers["Connection"] = "keep-alive"
+    body = req.data
+    if body is not None and not any(k.lower() == "content-length" for k in headers):
+        if isinstance(body, (bytes, bytearray, memoryview)):
+            headers["Content-Length"] = str(len(body))
+    timeout = getattr(req, "timeout", None)
+
+    for attempt in range(2):
+        conn, reused = pool.acquire(scheme, host, port, timeout, ssl_context=ssl_context)
+        try:
+            conn.request(req.get_method(), target, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw_body = resp.read()
+            status = resp.status
+            reason = resp.reason
+            msg = resp.msg
+            will_close = resp.will_close
+        except _STALE_CONN_ERRORS:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if reused and attempt == 0:
+                continue
+            raise
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+
+        if not will_close and status < 500:
+            pool.release(scheme, host, port, conn, ssl_context=ssl_context)
+        else:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+        wrapped = addinfourl(BytesIO(raw_body), msg, req.full_url, code=status)
+        wrapped.msg = reason  # type: ignore[attr-defined]
+        return wrapped
+
+    raise http.client.RemoteDisconnected("connection pool retry exhausted")
+
+
+class _PooledHTTPHandler(HTTPHandler):
+    def __init__(self, pool: _KeepAliveConnectionPool) -> None:
+        super().__init__()
+        self._pool = pool
+
+    def http_open(self, req: Request):
+        return _pooled_open(self._pool, req, scheme="http")
+
+
+class _PooledHTTPSHandler(HTTPSHandler):
+    def __init__(self, pool: _KeepAliveConnectionPool, *, context: ssl.SSLContext | None = None) -> None:
+        super().__init__(context=context)
+        self._pool = pool
+        self._ssl_context = context
+
+    def https_open(self, req: Request):
+        return _pooled_open(self._pool, req, scheme="https", ssl_context=self._ssl_context)
+
+
 class APIBackend:
     DEFAULT_TIMEOUT = 2
 
     def __init__(self, paths: AppPaths):
         self.paths = paths
         self._openers: dict[tuple[str, str | None], OpenerDirector] = {}
+        self._openers_lock = threading.Lock()
+        self._pool = _KeepAliveConnectionPool()
+        self._ctrl_cache_lock = threading.Lock()
+        self._ctrl_cache: tuple[tuple[Any, ...], str, str, int] | None = None
+
+    def close(self) -> None:
+        """主动释放连接池内所有空闲 TCP 连接。"""
+        self._pool.close_all()
 
     def controller_url(self) -> str:
         return self._controller_url_from_config(read_config(self.paths))
@@ -178,6 +375,11 @@ class APIBackend:
             raise APIUnavailableError(
                 "错误: 当前不支持 external-controller-unix；"
                 "Unix socket 控制面不会校验 secret，请改用 loopback HTTP/TLS controller"
+            )
+        if config.get("external-controller-pipe"):
+            raise APIUnavailableError(
+                "错误: 当前不支持 external-controller-pipe；"
+                "Named pipe 控制面不会校验 secret，请改用 loopback HTTP/TLS controller"
             )
 
         tls_addr = config.get("external-controller-tls")
@@ -253,15 +455,67 @@ class APIBackend:
         except (TypeError, ValueError):
             return self.DEFAULT_TIMEOUT
 
-    def request(self, method: str, path: str, payload: dict | None = None, *, request_timeout: float | None = None) -> Any:
-        # 一次 request 里 controller / secret / timeout 以前各自 read_config，
-        # 大 config.yaml 会把 localhost 的 5ms 调用拖成 300ms+。
+    def _resolve_request_params(self) -> tuple[str, str, int]:
+        """缓存 (controller_url, secret, timeout)，避免高频轮询/测速时反复深拷贝 60KB config.yaml。"""
+        cfg_path = config_file(self.paths)
+        cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "")
+        try:
+            st = cfg_path.stat()
+            cfg_sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            cfg_sig = None
+
+        if cfg_sig is not None:
+            with self._ctrl_cache_lock:
+                cached = self._ctrl_cache
+                if cached is not None:
+                    sig, base_url, secret, timeout = cached
+                    cached_cfg_sig, cached_cred_dir, secret_path_str, cached_secret_sig = sig
+                    if cached_cfg_sig == cfg_sig and cached_cred_dir == cred_dir:
+                        if not secret_path_str:
+                            return base_url, secret, timeout
+                        try:
+                            sst = Path(secret_path_str).stat()
+                            if (sst.st_mtime_ns, sst.st_size) == cached_secret_sig:
+                                return base_url, secret, timeout
+                        except OSError:
+                            pass
+
         config = read_config(self.paths)
-        url = f"{self._controller_url_from_config(config)}{path}"
+        base_url = self._controller_url_from_config(config)
+        secret = self._secret_from_config(config)
+        timeout = self._timeout_from_config(config)
+
+        if cfg_sig is not None and not str(config.get("secret-keyring-service", "") or "").strip():
+            secret_path_str = ""
+            secret_sig: tuple[int, int] | None = None
+            raw_secret_path = str(config.get("secret-file", "") or "").strip()
+            if raw_secret_path:
+                expanded = Path(raw_secret_path).expanduser()
+                secret_path_str = str(expanded)
+                try:
+                    sst = expanded.stat()
+                    secret_sig = (sst.st_mtime_ns, sst.st_size)
+                except OSError:
+                    secret_sig = None
+            # 若使用了 systemd credential，按文件路径同样校验变更
+            cred_name = str(config.get("secret-systemd-credential", "") or "").strip()
+            if not cred_name:
+                with self._ctrl_cache_lock:
+                    self._ctrl_cache = (
+                        (cfg_sig, cred_dir, secret_path_str, secret_sig),
+                        base_url,
+                        secret,
+                        timeout,
+                    )
+        return base_url, secret, timeout
+
+    def request(self, method: str, path: str, payload: dict | None = None, *, request_timeout: float | None = None) -> Any:
+        base_url, secret, default_timeout = self._resolve_request_params()
+        url = f"{base_url}{path}"
         body = None
         headers: dict[str, str] = {}
 
-        secret = self._secret_from_config(config)
         if secret:
             headers["Authorization"] = f"Bearer {secret}"
 
@@ -271,13 +525,15 @@ class APIBackend:
 
         request = Request(url, data=body, method=method, headers=headers)
         try:
-            effective_timeout = request_timeout if request_timeout is not None else self._timeout_from_config(config)
+            effective_timeout = request_timeout if request_timeout is not None else default_timeout
             handle = self._http_opener(url).open(request, timeout=effective_timeout)
             with handle as response:
-                response_body = response.read().decode("utf-8")
+                response_body = response.read().decode("utf-8", errors="replace")
                 if not response_body.strip():
                     return {}
                 return json.loads(response_body)
+        except json.JSONDecodeError as exc:
+            raise APIUnavailableError(f"错误: Mihomo API 返回了非法的 JSON 响应 ({path})") from exc
         except HTTPError as exc:
             body_text = ""
             try:
@@ -303,22 +559,25 @@ class APIBackend:
             raise APIUnavailableError("错误: Mihomo API 不可访问，请检查 external-controller、secret 或服务状态") from exc
 
     def _http_opener(self, url: str) -> OpenerDirector:
-        """同一进程内按 (scheme, hostname) 复用 opener，避免每发一个 DELETE 就新建 TCP，
-        同时防止在 HTTP 与 loopback/remote HTTPS 控制器之间切换时复用错误的 SSLContext。
+        """同一进程内按 (scheme, hostname) 线程安全复用带 Keep-Alive 连接池的 opener，
+        避免每发一个请求就新建 TCP，同时防止 HTTP 与 loopback/remote HTTPS 控制器之间复用错误 SSLContext。
 
         Controller 流量不能再套一层正在管理的代理，所以固定 `ProxyHandler({})`。
         """
         parsed = urlparse(url)
         key = (parsed.scheme, parsed.hostname)
-        opener = self._openers.get(key)
-        if opener is None:
-            handlers: list[BaseHandler] = [ProxyHandler({})]
-            context = self._tls_context(url)
-            if context is not None:
-                handlers.append(HTTPSHandler(context=context))
-            opener = build_opener(*handlers)
-            self._openers[key] = opener
-        return opener
+        with self._openers_lock:
+            opener = self._openers.get(key)
+            if opener is None:
+                context = self._tls_context(url)
+                handlers: list[BaseHandler] = [
+                    ProxyHandler({}),
+                    _PooledHTTPHandler(self._pool),
+                    _PooledHTTPSHandler(self._pool, context=context),
+                ]
+                opener = build_opener(*handlers)
+                self._openers[key] = opener
+            return opener
 
     def _tls_context(self, url: str) -> ssl.SSLContext | None:
         parsed = urlparse(url)
@@ -502,15 +761,30 @@ class APIBackend:
         return result
 
     def switch_group(self, group_name: str, target_name: str) -> None:
-        self.request("PUT", f"/proxies/{quote(group_name, safe='')}", {"name": target_name})
-        if group_name in ("AI-MANUAL", "AI-GEMINI", "AI-CLAUDE") and target_name:
-            try:
-                from ..services.verge import record_cproxy_fixed_selection
+        from ..ai_registry import AI_EGRESS_GROUPS
 
-                if self.paths.state_dir.is_dir():
-                    record_cproxy_fixed_selection(self.paths, group_name, target_name)
+        should_sync_prefer = group_name in AI_EGRESS_GROUPS and bool(target_name) and self.paths.state_dir.is_dir()
+        prev_synced: str | None = None
+        if should_sync_prefer:
+            # 必须在 PUT /proxies 之前先登记 cproxy 基线，避免守护进程 5s 轮询在 PUT 与登记窗口期
+            # 把自动重排切流误判成用户在 Verge GUI 的手动点击。若 PUT 失败则回滚基线。
+            try:
+                from ..services.ai_prefer import record_cproxy_fixed_selection
+
+                prev_synced = record_cproxy_fixed_selection(self.paths, group_name, target_name)
             except Exception:
-                pass
+                should_sync_prefer = False
+        try:
+            self.request("PUT", f"/proxies/{quote(group_name, safe='')}", {"name": target_name})
+        except BaseException:
+            if should_sync_prefer and prev_synced is not None:
+                try:
+                    from ..services.ai_prefer import record_cproxy_fixed_selection
+
+                    record_cproxy_fixed_selection(self.paths, group_name, prev_synced)
+                except Exception:
+                    pass
+            raise
 
     def delay_test(self, target_name: str, url: str, timeout: int, *, request_timeout: float | None = None) -> dict[str, Any]:
         query = urlencode({"url": url, "timeout": timeout})

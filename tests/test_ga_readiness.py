@@ -4,6 +4,7 @@ import sys
 import tarfile
 from pathlib import Path
 
+import pytest
 import yaml
 
 from cproxy.audit import audit_log_file, write_audit_event
@@ -149,6 +150,7 @@ def test_security_check_cli_returns_nonzero_for_insecure_config(tmp_path):
     assert "non-loopback-controller" in result.stdout
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux bash GA packaging scripts")
 def test_ga_artifact_scripts_build_and_verify(tmp_path):
     out_dir = tmp_path / "ga"
 
