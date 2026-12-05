@@ -15,7 +15,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..ai_registry import AI_EGRESS_GROUPS, AI_GEMINI_KEEPALIVE_GROUP, AI_GROUP_LABELS
+from ..ai_registry import (
+    AI_EGRESS_GROUPS,
+    AI_GEMINI_KEEPALIVE_GROUP,
+    AI_GROUP_LABELS,
+    AI_KEEPALIVE_GROUP_BY_EGRESS,
+)
 from ..backend.api import APIBackend
 from ..config import (
     AppPaths,
@@ -25,6 +30,7 @@ from ..config import (
     ai_watch_state_file,
     default_paths,
     is_pid_alive,
+    load_yaml_file,
     read_config,
     runtime_file,
     subscription_info_file,
@@ -233,11 +239,106 @@ def format_h2_keepalive_summary(port: int, stats: dict[str, int | float]) -> str
     return f"127.0.0.1:{port} · {tls_part} · 已发 PING {pings}{pass_tag}"
 
 
+def _format_compact_count(value: int) -> str:
+    n = max(0, int(value))
+    if n < 1_000:
+        return str(n)
+    if n < 100_000:
+        return f"{n / 1_000:.1f}k"
+    if n < 1_000_000:
+        return f"{round(n / 1_000)}k"
+    return f"{n / 1_000_000:.1f}M"
+
+
+def format_h2_keepalive_compact_summary(
+    port: int,
+    stats: dict[str, int | float],
+    *,
+    routed_channels: int | None = None,
+    total_channels: int | None = None,
+    bypassed: bool = False,
+) -> str:
+    """供调度系统表格使用的紧凑保活摘要，避免在常规终端宽度下超宽折行。"""
+    h2_s = int(stats.get("h2_sessions") or 0)
+    ws_s = int(stats.get("ws_sessions") or 0)
+    h1_s = int(stats.get("http1_sessions") or 0)
+    tls_total = h2_s + ws_s + h1_s
+    pings = int(stats.get("pings_sent") or 0)
+    act_s = int(stats.get("active_sessions") or 0)
+
+    if bypassed:
+        ch_part = (
+            f" ({routed_channels}/{total_channels} 接管)"
+            if routed_channels is not None and total_channels
+            else ""
+        )
+        return f":{port} · 已被旁路{ch_part}"
+
+    parts = [f":{port}", f"{act_s}活跃"]
+    if routed_channels is not None and total_channels:
+        parts.append(f"{routed_channels}/{total_channels}接管")
+    if tls_total > 0:
+        parts.append(f"累计{_format_compact_count(tls_total)}")
+    elif pings > 0:
+        parts.append(f"PING {_format_compact_count(pings)}")
+    return " · ".join(parts)
+
+
+def _summarize_keepalive_channels(
+    groups_map: dict[str, Any] | None,
+    *,
+    h2_running: bool,
+) -> dict[str, Any]:
+    configured: list[str] = []
+    routed: list[str] = []
+    bypassed: dict[str, str] = {}
+    per_egress: dict[str, dict[str, str]] = {}
+    gmap = groups_map or {}
+
+    for egress_group in AI_EGRESS_GROUPS:
+        ka_name = AI_KEEPALIVE_GROUP_BY_EGRESS.get(egress_group, "")
+        ka_obj = gmap.get(ka_name) if ka_name else None
+        if ka_obj is None:
+            per_egress[egress_group] = {
+                "group": ka_name,
+                "state": "unconfigured",
+                "target": "",
+            }
+            continue
+        configured.append(egress_group)
+        ka_current = str(getattr(ka_obj, "current", "") or "").strip()
+        if not h2_running:
+            state = "stopped"
+        elif ka_current and ka_current != "H2-KEEPALIVE":
+            state = "bypassed"
+            bypassed[ka_name] = ka_current
+        else:
+            state = "active"
+            routed.append(egress_group)
+        per_egress[egress_group] = {
+            "group": ka_name,
+            "state": state,
+            "target": ka_current or ("H2-KEEPALIVE" if h2_running else ""),
+        }
+
+    return {
+        "configured": configured,
+        "routed": routed,
+        "bypassed": bypassed,
+        "per_egress": per_egress,
+    }
+
+
+def _is_h2_keepalive_unit_installed(paths: AppPaths) -> bool:
+    return (paths.config_dir.parent / "systemd" / "user" / "cproxy-h2-keepalive.service").is_file()
+
+
 def collect_scheduler_telemetry(
     paths: AppPaths,
     *,
     max_heartbeat_age_sec: float = 90.0,
     now: float | None = None,
+    groups_map: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """汇总调度与看护遥测：同时兼容 Windows `verge daemon` 与 Linux `systemd --user` 定时器 / `ai-watch`。"""
     ts = time.time() if now is None else now
@@ -351,20 +452,21 @@ def collect_scheduler_telemetry(
     gemini_order_count = _order_list_count(ai_gemini_order_file(paths))
     claude_order_count = _order_list_count(ai_claude_order_file(paths))
 
-    v_parts = [
-        f"{AI_GROUP_LABELS[g]}={last_verdicts[g]}"
-        for g in AI_EGRESS_GROUPS
-        if g in last_verdicts
-    ]
-    watch_summary = ", ".join(v_parts) if v_parts else "就绪"
+    v_items = [(AI_GROUP_LABELS[g], last_verdicts[g]) for g in AI_EGRESS_GROUPS if g in last_verdicts]
+    if v_items and len(v_items) >= 2 and all(val == "ok" for _, val in v_items):
+        watch_summary = "全组 ok"
+    elif v_items:
+        watch_summary = ", ".join(f"{lbl}={val}" for lbl, val in v_items)
+    else:
+        watch_summary = "就绪"
     if total_switches or total_reaped:
-        watch_summary += f" · 切流 {total_switches} / 回收 {total_reaped}"
+        watch_summary += f" · 切{_format_compact_count(total_switches)}/收{_format_compact_count(total_reaped)}"
 
     if manual_order_count or gemini_order_count or claude_order_count:
-        reb_parts = [f"通用 {manual_order_count} 节点", f"Gemini {gemini_order_count} 节点"]
+        reb_parts = [f"通用{manual_order_count}", f"Gemini {gemini_order_count}"]
         if claude_order_count:
-            reb_parts.append(f"Claude {claude_order_count} 节点")
-        rebalance_summary = " · ".join(reb_parts)
+            reb_parts.append(f"Claude {claude_order_count}")
+        rebalance_summary = " · ".join(reb_parts) + " 节点"
     else:
         rebalance_summary = "等待首轮测速"
 
@@ -442,7 +544,7 @@ def collect_scheduler_telemetry(
                 _task_entry(
                     "subscription",
                     "cproxy-subscription.timer",
-                    "每日 04:00",
+                    "每日04:00",
                     False,
                     sub_age,
                     None,
@@ -507,19 +609,38 @@ def collect_scheduler_telemetry(
     from .h2_keepalive import DEFAULT_KEEPALIVE_PORT, is_h2_keepalive_running, load_h2_keepalive_stats
 
     h2_alive = is_h2_keepalive_running(paths.state_dir)
-    if h2_alive and not any(t.get("name") == "keepalive-gw" for t in tasks):
+    h2_unit_installed = _is_h2_keepalive_unit_installed(paths)
+    ka_info = _summarize_keepalive_channels(groups_map, h2_running=h2_alive)
+    show_h2_row = (h2_alive or h2_unit_installed or bool(ka_info["configured"])) and not any(
+        t.get("name") == "keepalive-gw" for t in tasks
+    )
+    if show_h2_row:
         h2_stats = load_h2_keepalive_stats(paths.state_dir)
         h2_updated = float(h2_stats.get("updated_at") or 0.0)
         h2_age = max(0.0, ts - h2_updated) if h2_updated > 0 else None
+        any_bypassed = h2_alive and bool(ka_info["bypassed"])
+        total_ch = len(ka_info["configured"])
+        routed_ch = len(ka_info["routed"])
+        if h2_alive:
+            h2_summary = format_h2_keepalive_compact_summary(
+                DEFAULT_KEEPALIVE_PORT,
+                h2_stats,
+                routed_channels=routed_ch if total_ch > 0 else None,
+                total_channels=total_ch if total_ch > 0 else None,
+                bypassed=any_bypassed,
+            )
+        else:
+            h2_summary = f":{DEFAULT_KEEPALIVE_PORT} · 未运行（长思考无防断流保护）"
         tasks.append(
             {
                 "name": "h2-keepalive",
                 "unit": "cproxy-h2-keepalive.service",
-                "interval": "4.5s",
-                "active": True,
+                "interval": "常驻",
+                "active": h2_alive,
+                "degraded": any_bypassed,
                 "last_ago_sec": round(h2_age, 1) if h2_age is not None else None,
-                "next_in_sec": 4.5,
-                "summary": format_h2_keepalive_summary(DEFAULT_KEEPALIVE_PORT, h2_stats),
+                "next_in_sec": None,
+                "summary": h2_summary,
             }
         )
 
@@ -543,43 +664,155 @@ def collect_scheduler_telemetry(
     }
 
 
+def collect_default_egress_status(
+    paths: AppPaths,
+    groups_map: dict[str, Any] | None = None,
+    *,
+    raw_connections: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """解析 runtime.yaml 中 MATCH 默认出口的实际链路、存活状态、延迟与活跃连接数。"""
+    if not groups_map:
+        return None
+    try:
+        data = load_yaml_file(runtime_file(paths))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    rules = data.get("rules")
+    if not isinstance(rules, list):
+        return None
+
+    match_group: str | None = None
+    for rule in reversed(rules):
+        text = str(rule)
+        if text.startswith("MATCH,"):
+            target = text.split(",", 1)[1].strip()
+            if target:
+                match_group = target
+            break
+    if not match_group or match_group.upper() in {"DIRECT", "REJECT"} or match_group in AI_EGRESS_GROUPS:
+        return None
+
+    root_obj = groups_map.get(match_group)
+    if root_obj is None:
+        return None
+
+    chain: list[str] = [match_group]
+    seen = {match_group}
+    cur_name = match_group
+    switch_group = match_group
+    while True:
+        cur_obj = groups_map.get(cur_name)
+        if cur_obj is None:
+            break
+        if str(getattr(cur_obj, "type", "") or "").lower() in {"select", "selector"}:
+            switch_group = cur_name
+        nxt = str(getattr(cur_obj, "current", "") or "").strip()
+        if not nxt or nxt == "-" or nxt in seen:
+            break
+        chain.append(nxt)
+        seen.add(nxt)
+        cur_name = nxt
+
+    leaf = chain[-1]
+    leaf_obj = groups_map.get(leaf)
+    leaf_alive = getattr(leaf_obj, "alive", None) if leaf_obj is not None else getattr(root_obj, "alive", None)
+    leaf_delay = getattr(leaf_obj, "delay", None) if leaf_obj is not None else getattr(root_obj, "delay", None)
+    leaf_protocol = str(getattr(leaf_obj, "type", "") or "").strip() if leaf_obj is not None else ""
+
+    active_conns = 0
+    for c in raw_connections or []:
+        if not isinstance(c, dict):
+            continue
+        chains = [str(x) for x in (c.get("chains") or [])]
+        if match_group in chains:
+            active_conns += 1
+
+    return {
+        "group": match_group,
+        "chain": chain,
+        "leaf": leaf,
+        "switch_group": switch_group,
+        "alive": leaf_alive,
+        "delay": leaf_delay,
+        "protocol": leaf_protocol,
+        "is_iepl": is_iepl_node(leaf, paths) if leaf and leaf != "-" else False,
+        "active_connections": active_conns,
+    }
+
+
 def collect_ai_egress_deep_status(
     paths: AppPaths,
     groups_map: dict[str, Any] | None = None,
     scheduler: dict[str, Any] | None = None,
     now: float | None = None,
+    *,
+    raw_connections: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """收集 AI-MANUAL / AI-GEMINI / AI-CLAUDE 的深度状态：看护判定、线路安全性、活跃连接数、顺位备选与冷却数。"""
+    """收集 AI-MANUAL / AI-GEMINI / AI-CLAUDE 的深度状态：看护判定、线路安全性、真实存活池、保活与连接数。"""
     from .ai_watch import COOLDOWN_SECONDS
     from .ban import is_node_banned, load_active_bans
-    from .h2_keepalive import DEFAULT_KEEPALIVE_PORT, is_h2_keepalive_running, load_h2_keepalive_stats
+    from .h2_keepalive import (
+        DEFAULT_KEEPALIVE_PORT,
+        H2_PING_INTERVAL_SEC,
+        PING_INTERVAL_SEC,
+        is_h2_keepalive_running,
+        load_h2_keepalive_stats,
+    )
 
     ts = time.time() if now is None else now
-    sched = scheduler if scheduler is not None else collect_scheduler_telemetry(paths, now=ts)
+    sched = scheduler if scheduler is not None else collect_scheduler_telemetry(paths, now=ts, groups_map=groups_map)
     last_verdicts = dict(sched.get("last_verdicts") or {})
     watch_state, _ = _load_watch_telemetry_state(paths)
 
     conn_counts: dict[str, int] = {g: 0 for g in AI_EGRESS_GROUPS}
-    try:
-        conns_payload = APIBackend(paths).get_connections()
-        raw_conns = conns_payload.get("connections") if isinstance(conns_payload, dict) else []
-        for c in raw_conns if isinstance(raw_conns, list) else []:
-            if not isinstance(c, dict):
-                continue
-            chains = [str(x) for x in (c.get("chains") or [])]
-            for gname in AI_EGRESS_GROUPS:
-                if gname in chains:
-                    conn_counts[gname] = conn_counts.get(gname, 0) + 1
-    except Exception:
-        pass
+    conns_list = raw_connections
+    if conns_list is None:
+        try:
+            conns_payload = APIBackend(paths).get_connections()
+            raw_list = conns_payload.get("connections") if isinstance(conns_payload, dict) else []
+            conns_list = [c for c in raw_list if isinstance(c, dict)] if isinstance(raw_list, list) else []
+        except Exception:
+            conns_list = []
+    for c in conns_list:
+        if not isinstance(c, dict):
+            continue
+        chains = [str(x) for x in (c.get("chains") or [])]
+        for gname in AI_EGRESS_GROUPS:
+            if gname in chains:
+                conn_counts[gname] = conn_counts.get(gname, 0) + 1
+
+    h2_running = is_h2_keepalive_running(paths.state_dir)
+    h2_unit_installed = _is_h2_keepalive_unit_installed(paths)
+    ka_info = _summarize_keepalive_channels(groups_map, h2_running=h2_running)
 
     active_bans = load_active_bans(paths, now=ts)
     details: dict[str, dict[str, Any]] = {}
+    gmap = groups_map or {}
     for gname in AI_EGRESS_GROUPS:
-        gobj = (groups_map or {}).get(gname)
+        gobj = gmap.get(gname)
         if gobj is None:
             continue
-        leaf = resolve_current_leaf(groups_map or {}, gname) or str(getattr(gobj, "current", "") or "-")
+        leaf = resolve_current_leaf(gmap, gname) or str(getattr(gobj, "current", "") or "-")
+        leaf_obj = gmap.get(leaf)
+        leaf_alive = getattr(leaf_obj, "alive", None) if leaf_obj is not None else getattr(gobj, "alive", None)
+        leaf_delay = getattr(leaf_obj, "delay", None) if leaf_obj is not None else None
+        if leaf_delay is None:
+            # 沿策略组链向下查找最近的实测延迟（兼容 AI-MANUAL -> AI-AUTO -> AI-US 嵌套结构）
+            cur_walk = gname
+            seen_walk = {cur_walk}
+            while cur_walk in gmap:
+                w_obj = gmap[cur_walk]
+                w_delay = getattr(w_obj, "delay", None)
+                if w_delay is not None:
+                    leaf_delay = w_delay
+                nxt_walk = str(getattr(w_obj, "current", "") or "").strip()
+                if not nxt_walk or nxt_walk == "-" or nxt_walk in seen_walk:
+                    break
+                seen_walk.add(nxt_walk)
+                cur_walk = nxt_walk
+        leaf_protocol = str(getattr(leaf_obj, "type", "") or "").strip() if leaf_obj is not None else ""
         iepl = is_iepl_node(leaf, paths) if leaf and leaf != "-" else False
         raw_gs = watch_state.get(gname)
         gs: dict[str, Any] = raw_gs if isinstance(raw_gs, dict) else {}
@@ -601,18 +834,39 @@ def collect_ai_egress_deep_status(
             for c in raw_cands
             if c
             and str(c) != "AI-AUTO"
-            and not (groups_map and str(c) in groups_map and getattr(groups_map[str(c)], "candidates", None))
+            and not (str(c) in gmap and getattr(gmap[str(c)], "candidates", None))
         ]
+        dead_cands = {
+            c
+            for c in leaf_cands
+            if c in gmap and getattr(gmap[c], "alive", None) is False
+        }
+        dead_count = len(dead_cands)
+        alive_count = max(0, len(leaf_cands) - dead_count)
+        healthy_count = sum(1 for c in leaf_cands if c not in dead_cands and c not in cooled_set)
+
         next_standby = [
             c
             for c in leaf_cands
             if c != leaf
             and c not in cooled_set
+            and c not in dead_cands
             and not is_iepl_node(c, paths)
             and not (active_bans and is_node_banned(c, active_bans))
             and not (gname == "AI-GEMINI" and is_gemini_geo_blocked(c, paths, now=ts))
             and not (gname == "AI-CLAUDE" and is_claude_blocked(c, paths, now=ts))
         ]
+        if len(next_standby) < 2:
+            for c in leaf_cands:
+                if (
+                    c != leaf
+                    and c not in next_standby
+                    and c not in dead_cands
+                    and not (active_bans and is_node_banned(c, active_bans))
+                ):
+                    next_standby.append(c)
+                if len(next_standby) >= 2:
+                    break
         if len(next_standby) < 2:
             for c in leaf_cands:
                 if (
@@ -624,30 +878,48 @@ def collect_ai_egress_deep_status(
                 if len(next_standby) >= 2:
                     break
 
+        ch_ka = ka_info["per_egress"].get(gname, {})
         entry: dict[str, Any] = {
             "group": gname,
             "leaf": leaf,
+            "delay": leaf_delay,
+            "alive": leaf_alive,
+            "protocol": leaf_protocol,
             "verdict": str(last_verdicts.get(gname) or "ok" if sched.get("configured") else "-"),
             "is_iepl": iepl,
             "line_label": "专线/IEPL [风险]" if iepl else "1X 独立 IP [安全]",
             "active_connections": conn_counts.get(gname, 0),
             "next_candidates": next_standby[:2],
             "pool_size": len(leaf_cands),
+            "alive_count": alive_count,
+            "dead_count": dead_count,
+            "healthy_count": healthy_count,
             "cooldown_count": active_cooldowns,
+            "keepalive_group": str(ch_ka.get("group") or ""),
+            "keepalive_state": str(ch_ka.get("state") or "unconfigured"),
+            "keepalive_target": str(ch_ka.get("target") or ""),
         }
-        if gname == "AI-GEMINI" and is_h2_keepalive_running(paths.state_dir):
+        if gname == "AI-GEMINI" and (h2_running or bool(ka_info["configured"]) or h2_unit_installed):
             h2_stats = load_h2_keepalive_stats(paths.state_dir)
             h2_s = int(h2_stats.get("h2_sessions") or 0)
             ws_s = int(h2_stats.get("ws_sessions") or 0)
             h1_s = int(h2_stats.get("http1_sessions") or 0)
-            ka_group = (groups_map or {}).get(AI_GEMINI_KEEPALIVE_GROUP)
+            ka_group = gmap.get(AI_GEMINI_KEEPALIVE_GROUP)
             ka_current = str(getattr(ka_group, "current", "") or "") if ka_group is not None else ""
-            bypassed = bool(ka_group is not None and ka_current and ka_current != "H2-KEEPALIVE")
+            bypassed = bool(h2_running and ka_group is not None and ka_current and ka_current != "H2-KEEPALIVE")
             entry["h2_keepalive"] = {
-                "active": True,
-                "routed": not bypassed,
+                "active": h2_running,
+                "stopped": not h2_running,
+                "routed": h2_running and not bypassed,
                 "bypassed": bypassed,
-                "routed_target": ka_current or "H2-KEEPALIVE",
+                "any_bypassed": h2_running and bool(ka_info["bypassed"]),
+                "bypassed_groups": dict(ka_info["bypassed"]),
+                "routed_target": ka_current or ("H2-KEEPALIVE" if h2_running else ""),
+                "channels_routed": len(ka_info["routed"]),
+                "channels_total": len(ka_info["configured"]),
+                "h2_ping_interval_sec": H2_PING_INTERVAL_SEC,
+                "ws_ping_interval_sec": PING_INTERVAL_SEC,
+                "leaf_protocol": leaf_protocol,
                 "port": DEFAULT_KEEPALIVE_PORT,
                 "pings_sent": int(h2_stats.get("pings_sent") or 0),
                 "ws_pings_sent": int(h2_stats.get("ws_pings_sent") or 0),

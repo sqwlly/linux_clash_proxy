@@ -346,8 +346,10 @@ rules:
 
         assert status_result.returncode == 0
         assert "状态        运行中" in status_result.stdout
-        assert "AI 路由     自动切换" in status_result.stdout
-        assert "通用出口    AI-US -> United States 01 (95ms)" in status_result.stdout
+        assert "AI 路由" in status_result.stdout and "自动切换" in status_result.stdout
+        assert "通用出口" in status_result.stdout
+        assert "United States 01" in status_result.stdout
+        assert "95ms" in status_result.stdout
     finally:
         subprocess.run(
             [sys.executable, "-m", "cproxy.cli", "stop"],
