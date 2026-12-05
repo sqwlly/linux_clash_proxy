@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..ai_registry import AI_EGRESS_GROUPS, AI_GROUP_LABELS
+from ..ai_registry import AI_EGRESS_GROUPS, AI_GEMINI_KEEPALIVE_GROUP, AI_GROUP_LABELS
 from ..backend.api import APIBackend
 from ..config import (
     AppPaths,
@@ -640,8 +640,14 @@ def collect_ai_egress_deep_status(
             h2_s = int(h2_stats.get("h2_sessions") or 0)
             ws_s = int(h2_stats.get("ws_sessions") or 0)
             h1_s = int(h2_stats.get("http1_sessions") or 0)
+            ka_group = (groups_map or {}).get(AI_GEMINI_KEEPALIVE_GROUP)
+            ka_current = str(getattr(ka_group, "current", "") or "") if ka_group is not None else ""
+            bypassed = bool(ka_group is not None and ka_current and ka_current != "H2-KEEPALIVE")
             entry["h2_keepalive"] = {
                 "active": True,
+                "routed": not bypassed,
+                "bypassed": bypassed,
+                "routed_target": ka_current or "H2-KEEPALIVE",
                 "port": DEFAULT_KEEPALIVE_PORT,
                 "pings_sent": int(h2_stats.get("pings_sent") or 0),
                 "ws_pings_sent": int(h2_stats.get("ws_pings_sent") or 0),

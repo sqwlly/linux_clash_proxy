@@ -1113,6 +1113,8 @@ def _render_ai_egress_topology(egress_details: dict, gemini_summary: str) -> Non
     )
     act_sess = int(h2_info.get("active_sessions") or 0)
     act_pass = int(h2_info.get("active_passthrough") or 0)
+    h2_bypassed = bool(h2_info.get("bypassed"))
+    routed_target = str(h2_info.get("routed_target") or "AI-GEMINI")
     leaf_raw = gemini_summary.split("->", 1)[-1].strip() if "->" in gemini_summary else gemini_summary
     leaf_clean = _strip_flag_chars(leaf_raw) or "AI-GEMINI 节点"
 
@@ -1122,7 +1124,7 @@ def _render_ai_egress_topology(egress_details: dict, gemini_summary: str) -> Non
         return _style(s, ANSI_DIM)
 
     arr_top = f"   {_style('HTTP', ANSI_DIM)}    "
-    arr_mid = _style(" ────────▸ ", ANSI_GREEN)
+    arr_mid = _style(" ────────▸ ", ANSI_YELLOW if h2_bypassed else ANSI_GREEN)
     arr_bot_1 = f"   {_style(':7890', ANSI_DIM)}   "
     arr_top_2 = f"  {_style('SOCKS5', ANSI_DIM)}   "
     arr_bot_2 = f"  {_style('1X 专线', ANSI_DIM)}  "
@@ -1134,15 +1136,18 @@ def _render_ai_egress_topology(egress_details: dict, gemini_summary: str) -> Non
         f"  {b('╭' + '─' * w1 + '╮')}{arr_top}{b('╭' + '─' * w2 + '╮')}"
         f"{arr_top_2}{b('╭' + '─' * w3 + '╮')}{arr_top_3}{b('╭' + '─' * w4 + '╮')}"
     )
+    gw_title_color = ANSI_YELLOW if h2_bypassed else ANSI_CYAN
+    gw_sub = "  已被 mihomo 旁路" if h2_bypassed else "  4.5s 注入 PING 帧"
+    gw_sub_color = ANSI_RED if h2_bypassed else ANSI_GREEN
     print(
         f"  {b('│')}{_box_cell('  agy 客户端', w1, ANSI_BOLD)}{b('│')}{arr_mid}"
-        f"{b('│')}{_box_cell(f'  H2/WS 保活 :{h2_port}', w2, ANSI_BOLD, ANSI_CYAN)}{b('│')}{arr_mid}"
+        f"{b('│')}{_box_cell(f'  H2/WS 保活 :{h2_port}', w2, ANSI_BOLD, gw_title_color)}{b('│')}{arr_mid}"
         f"{b('│')}{_box_cell('  ' + leaf_clean, w3, ANSI_BOLD, ANSI_GREEN)}{b('│')}{arr_mid}"
         f"{b('│')}{_box_cell('  Cloud Code', w4, ANSI_BOLD)}{b('│')}"
     )
     print(
         f"  {b('│')}{_box_cell('  长思考请求', w1, ANSI_DIM)}{b('│')}{arr_bot_1}"
-        f"{b('│')}{_box_cell('  4.5s 注入 PING 帧', w2, ANSI_GREEN)}{b('│')}{arr_bot_2}"
+        f"{b('│')}{_box_cell(gw_sub, w2, gw_sub_color)}{b('│')}{arr_bot_2}"
         f"{b('│')}{_box_cell('  VLESS-WS 独立 IP', w3, ANSI_DIM)}{b('│')}{arr_bot_3}"
         f"{b('│')}{_box_cell('  Gemini API', w4, ANSI_DIM)}{b('│')}"
     )
@@ -1150,11 +1155,19 @@ def _render_ai_egress_topology(egress_details: dict, gemini_summary: str) -> Non
         f"  {b('╰' + '─' * w1 + '╯')}           {b('╰' + '─' * 9 + '┬' + '─' * 10 + '╯')}"
         f"           {b('╰' + '─' * w3 + '╯')}           {b('╰' + '─' * w4 + '╯')}"
     )
-    gauge = _style("█" * 15, ANSI_GREEN) + _style("░", ANSI_DIM)
-    sess_meta = f"TLS接管 {act_sess}活跃/累计{tls_sess} 会话" if act_sess > 0 else f"TLS接管 {tls_sess} 会话"
-    pass_meta = f" · 旧进程直通 {act_pass}活跃" if act_pass > 0 else ""
-    meta = _style(f"(4.5s 心跳 vs 80s 断流阈值 · {sess_meta} · 已发 PING ×{h2_pings}{pass_meta})", ANSI_DIM)
-    print(f"{' ' * 39}{b('╰──▸')} 保活裕度  [{gauge}] 94%  {meta}")
+    if h2_bypassed:
+        warn_gauge = _style("░" * 16, ANSI_RED)
+        warn_meta = _style(
+            f"(AI-GEMINI-KEEPALIVE 当前回落至 {routed_target}，未经过 :{h2_port}，长思考可能断流)",
+            ANSI_YELLOW,
+        )
+        print(f"{' ' * 39}{b('╰──▸')} 保活状态  [{warn_gauge}] 0%  {warn_meta}")
+    else:
+        gauge = _style("█" * 15, ANSI_GREEN) + _style("░", ANSI_DIM)
+        sess_meta = f"TLS接管 {act_sess}活跃/累计{tls_sess} 会话" if act_sess > 0 else f"TLS接管 {tls_sess} 会话"
+        pass_meta = f" · 旧进程直通 {act_pass}活跃" if act_pass > 0 else ""
+        meta = _style(f"(4.5s 心跳 vs 80s 断流阈值 · {sess_meta} · 已发 PING ×{h2_pings}{pass_meta})", ANSI_DIM)
+        print(f"{' ' * 39}{b('╰──▸')} 保活裕度  [{gauge}] 94%  {meta}")
 
 
 def _render_scheduler_section(scheduler: dict) -> None:
@@ -1258,6 +1271,11 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
     if api_text != "可访问":
         warnings.append("Mihomo API 不可访问")
         recommended_actions.append("cproxy logs --lines 100")
+    gemini_detail = egress_details.get("AI-GEMINI")
+    h2_detail = gemini_detail.get("h2_keepalive") if isinstance(gemini_detail, dict) else None
+    if isinstance(h2_detail, dict) and h2_detail.get("bypassed"):
+        warnings.append("H2 保活网关 (:7895) 进程在线但已被 mihomo 旁路，长思考可能断流")
+        recommended_actions.append("systemctl --user restart cproxy-h2-keepalive.service")
 
     if json_output:
         metrics = collect_runtime_metrics(paths, snapshot.pid)

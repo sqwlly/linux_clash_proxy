@@ -154,6 +154,8 @@ def test_h2_keepalive_rejects_non_allowlisted_connect_and_has_ca_name_constraint
             for req in (
                 b"CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n",
                 b"CONNECT api.anthropic.com:8443 HTTP/1.1\r\nHost: api.anthropic.com:8443\r\n\r\n",
+                b"CONNECT cp.cloudflare.com:443 HTTP/1.1\r\nHost: cp.cloudflare.com:443\r\n\r\n",
+                b"CONNECT evil.example.com:80 HTTP/1.1\r\nHost: evil.example.com:80\r\n\r\n",
             ):
                 r, w = await asyncio.open_connection("127.0.0.1", port)
                 w.write(req)
@@ -167,6 +169,111 @@ def test_h2_keepalive_rejects_non_allowlisted_connect_and_has_ca_name_constraint
             await server.wait_closed()
 
     asyncio.run(_check_connect_acl())
+
+
+def test_h2_keepalive_serves_mihomo_connect_generate204_locally_without_upstream(tmp_path: Path):
+    """验证 mihomo `type: http` 出站的 `CONNECT cp.cloudflare.com:80` + 双次 `HEAD /generate_204`
+    （unified-delay）在本地零上游拨号直接返回 204，且隧道内拒绝非 generate_204 路径。
+    """
+    tls_dir = tmp_path / "tls"
+    h2_mod.ensure_local_ca_and_leaf_cert(tls_dir, install_system_trust=False)
+
+    async def _check() -> None:
+        # upstream_port=1 不可达，证明探活完全在本地闭环、绝不依赖 mihomo / CyberGuard 上游
+        proxy = h2_mod.H2KeepaliveProxy(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            upstream_host="127.0.0.1",
+            upstream_port=1,
+            tls_dir=tls_dir,
+            install_system_trust=False,
+        )
+        server = await asyncio.start_server(proxy.handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            # 1. mihomo unified-delay: CONNECT cp.cloudflare.com:80 后连续两次 HEAD /generate_204
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(
+                b"CONNECT cp.cloudflare.com:80 HTTP/1.1\r\n"
+                b"Host: cp.cloudflare.com:80\r\n"
+                b"Proxy-Connection: Keep-Alive\r\n\r\n"
+            )
+            await w.drain()
+            est = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), timeout=3.0)
+            assert est.startswith(b"HTTP/1.1 200 Connection Established")
+
+            for _ in range(2):
+                w.write(b"HEAD /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\n\r\n")
+                await w.drain()
+                resp = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), timeout=3.0)
+                assert resp.startswith(b"HTTP/1.1 204 No Content")
+            w.close()
+            await w.wait_closed()
+
+            # 2. 隧道内非 generate_204 路径必须返回 403 Forbidden（不得放行或拨号上游）
+            r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+            w2.write(b"CONNECT cp.cloudflare.com:80 HTTP/1.1\r\nHost: cp.cloudflare.com:80\r\n\r\n")
+            await w2.drain()
+            est2 = await asyncio.wait_for(r2.readuntil(b"\r\n\r\n"), timeout=3.0)
+            assert est2.startswith(b"HTTP/1.1 200 Connection Established")
+
+            w2.write(b"GET /admin HTTP/1.1\r\nHost: cp.cloudflare.com\r\n\r\n")
+            await w2.drain()
+            resp2 = await asyncio.wait_for(r2.readuntil(b"\r\n\r\n"), timeout=3.0)
+            assert resp2.startswith(b"HTTP/1.1 403 Forbidden")
+            w2.close()
+            await w2.wait_closed()
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_check())
+
+
+def test_status_telemetry_detects_h2_keepalive_bypass_state(tmp_path: Path, monkeypatch):
+    from cproxy.backend.models import ProxyGroup
+    from cproxy.services.telemetry import collect_ai_egress_deep_status
+
+    paths = _make_paths(tmp_path)
+    monkeypatch.setattr(h2_mod, "is_h2_keepalive_running", lambda *_a, **_kw: True)
+    monkeypatch.setattr(h2_mod, "load_h2_keepalive_stats", lambda *_a, **_kw: {"h2_sessions": 5, "pings_sent": 10})
+    monkeypatch.setattr("cproxy.services.telemetry.APIBackend.get_connections", lambda self: {"connections": []})
+
+    base_groups = {
+        "AI-GEMINI": ProxyGroup(name="AI-GEMINI", type="Fallback", current="DE-01", candidates=["DE-01", "UK-01"]),
+    }
+
+    bypassed_groups = {
+        **base_groups,
+        "AI-GEMINI-KEEPALIVE": ProxyGroup(
+            name="AI-GEMINI-KEEPALIVE",
+            type="Fallback",
+            current="AI-GEMINI",
+            candidates=["H2-KEEPALIVE", "AI-GEMINI"],
+        ),
+    }
+    deep_bypassed = collect_ai_egress_deep_status(
+        paths, groups_map=bypassed_groups, scheduler={"configured": False}
+    )
+    assert deep_bypassed["AI-GEMINI"]["h2_keepalive"]["bypassed"] is True
+    assert deep_bypassed["AI-GEMINI"]["h2_keepalive"]["routed"] is False
+    assert deep_bypassed["AI-GEMINI"]["h2_keepalive"]["routed_target"] == "AI-GEMINI"
+
+    routed_groups = {
+        **base_groups,
+        "AI-GEMINI-KEEPALIVE": ProxyGroup(
+            name="AI-GEMINI-KEEPALIVE",
+            type="Fallback",
+            current="H2-KEEPALIVE",
+            candidates=["H2-KEEPALIVE", "AI-GEMINI"],
+        ),
+    }
+    deep_routed = collect_ai_egress_deep_status(
+        paths, groups_map=routed_groups, scheduler={"configured": False}
+    )
+    assert deep_routed["AI-GEMINI"]["h2_keepalive"]["bypassed"] is False
+    assert deep_routed["AI-GEMINI"]["h2_keepalive"]["routed"] is True
+    assert deep_routed["AI-GEMINI"]["h2_keepalive"]["routed_target"] == "H2-KEEPALIVE"
 
 
 def test_ai_claude_registry_cli_defaults_completion_flush_traffic_and_prompt(tmp_path: Path, monkeypatch):

@@ -55,6 +55,7 @@ fi
 
 systemctl --user daemon-reload
 systemctl --user enable --now cproxy.service cproxy-h2-keepalive.service
+systemctl --user try-restart cproxy-h2-keepalive.service
 systemctl --user enable --now cproxy-refresh.timer cproxy-subscription.timer cproxy-ai-rebalance.timer cproxy-ai-watch.timer
 
 cat <<EOF
