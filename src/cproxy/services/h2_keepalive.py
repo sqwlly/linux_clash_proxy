@@ -71,6 +71,19 @@ KEEPALIVE_HOSTS = frozenset(
         ANTHROPIC_API_HOST,
     }
 )
+HEALTHCHECK_PROBE_HOSTS = frozenset(
+    {
+        "cp.cloudflare.com",
+        "www.gstatic.com",
+        "gstatic.com",
+        "connectivitycheck.gstatic.com",
+    }
+)
+_MAX_HEALTHCHECK_TUNNEL_REQUESTS = 8
+_HEALTHCHECK_TUNNEL_IDLE_TIMEOUT_SEC = 5.0
+# mihomo 以整数毫秒记录探活延迟，且在 REST /delay 接口与部分面板中将 delay == 0 视为失败 (503)；
+# 本地直答 204 若低于 1ms 会被截断为 0ms，这里保底延迟 2ms 以稳定上报 >= 1ms 的健康延迟。
+_LOCAL_HEALTHCHECK_MIN_DELAY_SEC = 0.002
 # 上游 Cloudflare 按 TLS 指纹挑战。stdlib OpenSSL 会得到 Cf-Mitigated，
 # 同一出口上完整 Chrome 指纹可以到达源站（401，缺登录态）。
 _UPSTREAM_CHROME_FINGERPRINT = "chrome:stable"
@@ -1728,6 +1741,63 @@ async def _bridge_http1_client_to_h2_upstream(
         await _flush_pending_stats_on_exit(stats_path)
 
 
+def _is_generate_204_target(target: str) -> bool:
+    raw = target.strip()
+    if not raw:
+        return False
+    path = urlsplit(raw).path
+    return path == "/generate_204" or path.endswith("/generate_204")
+
+
+async def _serve_local_healthcheck_tunnel(
+    client_r: asyncio.StreamReader,
+    client_w: asyncio.StreamWriter,
+) -> None:
+    """本地应答 mihomo `type: http` 出站的 `CONNECT <probe_host>:80` 探活隧道。
+
+    mihomo 对 `type: http` 出站做 url-test / fallback 探活（如 `http://cp.cloudflare.com/generate_204`）时，
+    会先发送 `CONNECT cp.cloudflare.com:80 HTTP/1.1`，建隧后再发送 1~2 次 `HEAD /generate_204`
+    （开启 `unified-delay` 时会连续发两次以剔除握手 RTT）。
+    直接在本地返回 204 而不拨号上游：既彻底杜绝 SSRF，又避免外部节点/DNS 故障导致本地保活网关被误判离线。
+    """
+    client_w.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+    await client_w.drain()
+    for _ in range(_MAX_HEALTHCHECK_TUNNEL_REQUESTS):
+        try:
+            req_head = await asyncio.wait_for(
+                client_r.readuntil(b"\r\n\r\n"),
+                timeout=_HEALTHCHECK_TUNNEL_IDLE_TIMEOUT_SEC,
+            )
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError, ConnectionError, OSError):
+            return
+        lines = req_head.split(b"\r\n")
+        first_line = lines[0].decode("latin1", errors="replace")
+        parts = first_line.split()
+        if len(parts) < 2 or parts[0].upper() not in ("GET", "HEAD") or not _is_generate_204_target(parts[1]):
+            client_w.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await client_w.drain()
+            return
+        want_close = False
+        for hdr_line in lines[1:]:
+            if b":" not in hdr_line:
+                continue
+            hk, hv = hdr_line.split(b":", 1)
+            if hk.strip().lower() == b"connection" and b"close" in hv.lower():
+                want_close = True
+                break
+        conn_hdr = b"close" if want_close else b"keep-alive"
+        if _LOCAL_HEALTHCHECK_MIN_DELAY_SEC > 0:
+            await asyncio.sleep(_LOCAL_HEALTHCHECK_MIN_DELAY_SEC)
+        client_w.write(
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: "
+            + conn_hdr
+            + b"\r\n\r\n"
+        )
+        await client_w.drain()
+        if want_close:
+            return
+
+
 def _parse_connect_authority(authority: str) -> tuple[str, int]:
     """解析并校验 HTTP CONNECT authority（支持域名、IPv4 与 `[IPv6]:port`）。"""
     raw = authority.strip()
@@ -1916,7 +1986,9 @@ class H2KeepaliveProxy:
             req_head = await asyncio.wait_for(client_r.readuntil(b"\r\n\r\n"), timeout=10.0)
             first_line = req_head.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
             parts = first_line.split()
-            if len(parts) >= 2 and parts[0].upper() in ("GET", "HEAD") and "generate_204" in parts[1]:
+            if len(parts) >= 2 and parts[0].upper() in ("GET", "HEAD") and _is_generate_204_target(parts[1]):
+                if _LOCAL_HEALTHCHECK_MIN_DELAY_SEC > 0:
+                    await asyncio.sleep(_LOCAL_HEALTHCHECK_MIN_DELAY_SEC)
                 client_w.write(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                 await client_w.drain()
                 return
@@ -1929,6 +2001,12 @@ class H2KeepaliveProxy:
             except ValueError:
                 client_w.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
                 await client_w.drain()
+                return
+
+            # mihomo 对 type: http 出站执行 http://.../generate_204 探活时会先发 CONNECT <probe_host>:80，
+            # 本地直接终止并应答 204（绝不拨号上游，零 SSRF 且与外部节点/DNS 解耦）
+            if target_host in HEALTHCHECK_PROBE_HOSTS and target_port == 80:
+                await _serve_local_healthcheck_tunnel(client_r, client_w)
                 return
 
             # 仅允许白名单 AI 主机的 443 端口通过本地保活网关，拒绝充当无认证通用代理 / SSRF 中继

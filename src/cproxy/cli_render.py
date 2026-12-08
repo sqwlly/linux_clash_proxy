@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sys
+import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
@@ -27,7 +29,7 @@ from .backend.runtime import (
 from .backend.runtime_metrics import collect_runtime_metrics
 from .config import AppPaths, default_paths, log_file, read_config
 from .diagnostics import ConnectivityReport, GroupCheckReport, run_ai_probe
-from .doctor import run_doctor
+from .doctor import LOW_QUOTA_FAIL_BYTES, LOW_QUOTA_WARN_BYTES, run_doctor
 from .feedback import Spinner
 from .logs import follow_lines, read_recent_lines
 from .output import STATUS_PROCESS_TOP_DEFAULT, normalize_name
@@ -991,17 +993,63 @@ def _format_sched_duration(seconds: object, *, suffix: str) -> str:
     return f"{h}h {m:02d}m {suffix}" if m else f"{h}h {suffix}"
 
 
+def _status_terminal_width() -> int:
+    if sys.stdout.isatty():
+        return max(72, shutil.get_terminal_size((120, 24)).columns)
+    return 120
+
+
+def _truncate_display(text: str, max_width: int) -> str:
+    if max_width <= 0 or _display_width(text) <= max_width:
+        return text
+    if max_width == 1:
+        return "…"
+    trimmed = text
+    while trimmed and _display_width(trimmed) + 1 > max_width:
+        trimmed = trimmed[:-1]
+    return trimmed + "…"
+
+
+def _format_compact_int(value: int) -> str:
+    n = max(0, int(value))
+    if n < 1_000:
+        return str(n)
+    if n < 100_000:
+        return f"{n / 1_000:.1f}k"
+    if n < 1_000_000:
+        return f"{round(n / 1_000)}k"
+    return f"{n / 1_000_000:.1f}M"
+
+
 def _render_rounded_table(
     headers: list[str],
     rows: list[list[TableCell]],
     *,
     aligns: list[str] | None = None,
     indent: str = "  ",
+    max_table_width: int | None = None,
 ) -> None:
     if not rows:
         return
     aligns = aligns or ["l"] * len(headers)
-    widths = _table_widths(headers, rows)
+    display_rows = rows
+    widths = _table_widths(headers, display_rows)
+    if max_table_width is not None and len(widths) >= 2:
+        chrome = len(indent) + 4 + 3 * (len(widths) - 1)
+        total = chrome + sum(widths)
+        if total > max_table_width:
+            overflow = total - max_table_width
+            min_last = max(_display_width(headers[-1]), 12)
+            target_last = max(min_last, widths[-1] - overflow)
+            if target_last < widths[-1]:
+                display_rows = [
+                    [
+                        *row[:-1],
+                        (_truncate_display(row[-1][0], target_last), row[-1][1]),
+                    ]
+                    for row in rows
+                ]
+                widths = _table_widths(headers, display_rows)
 
     def b(s: str) -> str:
         return _style(s, ANSI_DIM)
@@ -1019,16 +1067,18 @@ def _render_rounded_table(
     print(border("╭", "┬", "╮"))
     print(fmt_row([(h, (ANSI_BOLD,)) for h in headers]))
     print(border("├", "┼", "┤"))
-    for row in rows:
+    for row in display_rows:
         print(fmt_row(row))
     print(border("╰", "┴", "╯"))
 
 
-def _sched_phase_bar(task: dict, width: int = 8) -> TableCell:
+def _sched_phase_bar(task: dict, width: int = 6) -> TableCell:
     if not task.get("active"):
         return ("○" + "─" * (width - 1), (ANSI_DIM,))
+    if task.get("degraded"):
+        return ("━×━×━▸", (ANSI_YELLOW,))
     if task.get("name") in ("h2-keepalive", "keepalive-gw"):
-        return ("━◆━━◆━━▸", (ANSI_CYAN,))
+        return ("━◆━◆━▸", (ANSI_CYAN,))
     ago = task.get("last_ago_sec")
     nxt = task.get("next_in_sec")
     if isinstance(ago, (int, float)) and isinstance(nxt, (int, float)) and (ago + nxt) > 0:
@@ -1036,7 +1086,7 @@ def _sched_phase_bar(task: dict, width: int = 8) -> TableCell:
         pos = min(width - 1, max(0, int(round(ratio * (width - 1)))))
         track = "━" * pos + "●" + "─" * (width - 1 - pos)
         return (track, (ANSI_GREEN,))
-    return ("━━━●────", (ANSI_GREEN,))
+    return ("━━●───", (ANSI_GREEN,))
 
 
 def _strip_flag_chars(text: str) -> str:
@@ -1051,54 +1101,170 @@ def _box_cell(text: str, inner_width: int, *codes: str) -> str:
     return _style(padded, *codes) if codes else padded
 
 
-def _render_ai_egress_topology(egress_details: dict, gemini_summary: str) -> None:
-    if not egress_details:
+def _egress_delay_cell(delay: object, *, alive: object = None) -> TableCell:
+    if alive is False:
+        return ("离线", (ANSI_RED,))
+    if isinstance(delay, int):
+        state = delay_state(delay)
+        if state == "ok":
+            if delay >= 1500:
+                return (f"{delay}ms", (ANSI_RED,))
+            if delay >= 500:
+                return (f"{delay}ms", (ANSI_YELLOW,))
+            return (f"{delay}ms", (ANSI_GREEN,))
+        if state == "timeout":
+            return ("超时", (ANSI_YELLOW,))
+    return ("-", (ANSI_DIM,))
+
+
+def _egress_keepalive_cell(state: str, port: int = 7895) -> TableCell:
+    if state == "active":
+        return (f"● :{port}", (ANSI_GREEN,))
+    if state == "bypassed":
+        return ("⚠ 旁路", (ANSI_RED,))
+    if state == "stopped":
+        return ("○ 未启", (ANSI_RED,))
+    return ("-", (ANSI_DIM,))
+
+
+def _render_ai_egress_topology(
+    egress_details: dict,
+    gemini_summary: str,
+    default_egress: dict | None = None,
+) -> None:
+    if not egress_details and not default_egress:
         return
+    term_w = _status_terminal_width()
     print()
-    headers = ["通道", "看护", "线路品质", "活跃连接", "候选池健康度", "顺位备选"]
+    compact_egress = term_w < 104
+    headers = (
+        ["通道", "当前节点", "延迟", "看护", "保活", "连接", "候选池"]
+        if compact_egress
+        else ["通道", "当前节点", "延迟", "看护", "保活", "连接", "候选池", "备选"]
+    )
+    aligns = ["l", "l", "r", "l", "l", "r", "l"] if compact_egress else ["l", "l", "r", "l", "l", "r", "l", "l"]
     rows: list[list[TableCell]] = []
+    g_info_for_port = egress_details.get("AI-GEMINI") if isinstance(egress_details, dict) else None
+    h2_meta_port = (
+        int((g_info_for_port.get("h2_keepalive") or {}).get("port") or 7895)
+        if isinstance(g_info_for_port, dict)
+        else 7895
+    )
+
     for label, group_key in (("通用出口", "AI-MANUAL"), ("Gemini", "AI-GEMINI"), ("Claude", "AI-CLAUDE")):
-        info = egress_details.get(group_key)
+        info = egress_details.get(group_key) if isinstance(egress_details, dict) else None
         if not isinstance(info, dict):
             continue
+        leaf_raw = str(info.get("leaf") or "-")
+        leaf_name = _strip_flag_chars(normalize_name(leaf_raw)) or leaf_raw
+        is_iepl = bool(info.get("is_iepl"))
+        leaf_alive = info.get("alive")
+        if leaf_alive is False:
+            node_cell: TableCell = (leaf_name, (ANSI_RED,))
+        elif is_iepl:
+            node_cell = (f"{leaf_name} [IEPL]", (ANSI_YELLOW,))
+        else:
+            node_cell = (leaf_name, (ANSI_GREEN,))
+
+        delay_cell = _egress_delay_cell(info.get("delay"), alive=leaf_alive)
+
         verdict = str(info.get("verdict") or "-")
-        if verdict == "ok":
-            v_cell: TableCell = ("● 正常", (ANSI_GREEN,))
+        if leaf_alive is False:
+            v_cell: TableCell = ("✖ 离线", (ANSI_RED,))
+        elif verdict == "ok":
+            v_cell = ("● 正常", (ANSI_GREEN,))
         elif verdict in ("dead", "geo_blocked"):
             v_cell = (f"○ {verdict}", (ANSI_RED,))
         else:
             v_cell = (f"? {verdict}", (ANSI_DIM,))
 
-        is_iepl = bool(info.get("is_iepl"))
-        line_text = "专线/IEPL (风险)" if is_iepl else "1X 独立 IP (安全)"
-        line_cell: TableCell = (line_text, (ANSI_YELLOW,) if is_iepl else (ANSI_GREEN,))
+        ka_cell = _egress_keepalive_cell(str(info.get("keepalive_state") or "unconfigured"), port=h2_meta_port)
 
         conns = int(info.get("active_connections") or 0)
-        dots = "●" * min(conns, 4) + ("+" if conns > 4 else "") if conns > 0 else "○"
-        conn_cell: TableCell = (f"{conns} {dots}", (ANSI_GREEN,) if conns > 0 else (ANSI_DIM,))
+        conn_cell: TableCell = (f"{conns} ●", (ANSI_GREEN,)) if conns > 0 else ("0 ○", (ANSI_DIM,))
 
         pool_size = int(info.get("pool_size") or 0)
         cooled = int(info.get("cooldown_count") or 0)
-        healthy = max(0, pool_size - cooled)
-        bar_w = 8
-        filled = max(0, min(bar_w, round((healthy / pool_size) * bar_w))) if pool_size > 0 else 0
-        bar_str = "█" * filled + "░" * (bar_w - filled)
-        cool_suffix = f" (冷却 {cooled})" if cooled > 0 else ""
-        pool_cell: TableCell = (
-            f"{bar_str} {healthy}/{pool_size}{cool_suffix}",
-            (ANSI_YELLOW,) if cooled > 0 else (ANSI_GREEN,),
+        dead_n = int(info.get("dead_count") or 0)
+        healthy = int(
+            info["healthy_count"]
+            if "healthy_count" in info and info["healthy_count"] is not None
+            else max(0, pool_size - cooled)
         )
+        if pool_size == 0:
+            pool_cell: TableCell = ("-", (ANSI_DIM,))
+        else:
+            bar_w = 6
+            filled = max(0, min(bar_w, round((healthy / pool_size) * bar_w)))
+            bar_str = "█" * filled + "░" * (bar_w - filled)
+            cool_suffix = f"(冷{cooled})" if cooled > 0 else ""
+            if healthy == 0:
+                pool_color: tuple[str, ...] = (ANSI_RED,)
+            elif cooled > 0 or (dead_n > 0 and (healthy / pool_size) < 0.7):
+                pool_color = (ANSI_YELLOW,)
+            else:
+                pool_color = (ANSI_GREEN,)
+            pool_cell = (f"{bar_str} {healthy}/{pool_size}{cool_suffix}", pool_color)
 
         next_cands = [_strip_flag_chars(normalize_name(str(c))) for c in (info.get("next_candidates") or []) if c]
         standby_str = " → ".join(next_cands) if next_cands else "无可用备选"
-        rows.append([(label, (ANSI_BOLD,)), v_cell, line_cell, conn_cell, pool_cell, (standby_str, ())])
+        row_cells: list[TableCell] = [
+            (label, (ANSI_BOLD,)),
+            node_cell,
+            delay_cell,
+            v_cell,
+            ka_cell,
+            conn_cell,
+            pool_cell,
+        ]
+        if not compact_egress:
+            row_cells.append((standby_str, ()))
+        rows.append(row_cells)
+
+    if isinstance(default_egress, dict):
+        d_leaf_raw = str(default_egress.get("leaf") or "-")
+        d_leaf_name = _strip_flag_chars(normalize_name(d_leaf_raw)) or d_leaf_raw
+        d_alive = default_egress.get("alive")
+        if d_alive is False:
+            d_node_cell: TableCell = (d_leaf_name, (ANSI_RED,))
+            d_guard_cell: TableCell = ("✖ 离线", (ANSI_RED,))
+        elif d_alive is True:
+            d_node_cell = (d_leaf_name, (ANSI_CYAN,))
+            d_guard_cell = ("● 可用", (ANSI_GREEN,))
+        else:
+            d_node_cell = (d_leaf_name, (ANSI_CYAN,))
+            d_guard_cell = ("- 未测", (ANSI_DIM,))
+        d_delay_cell = _egress_delay_cell(default_egress.get("delay"), alive=d_alive)
+        d_conns = int(default_egress.get("active_connections") or 0)
+        d_conn_cell: TableCell = (f"{d_conns} ●", (ANSI_CYAN,)) if d_conns > 0 else ("0 ○", (ANSI_DIM,))
+        d_chain = [str(x) for x in (default_egress.get("chain") or []) if x]
+        d_path = " → ".join(d_chain[:-1]) if len(d_chain) >= 2 else str(default_egress.get("group") or "-")
+        d_row_cells: list[TableCell] = [
+            ("默认出口", (ANSI_BOLD, ANSI_DIM)),
+            d_node_cell,
+            d_delay_cell,
+            d_guard_cell,
+            ("-", (ANSI_DIM,)),
+            d_conn_cell,
+            (d_path, (ANSI_DIM,)),
+        ]
+        if not compact_egress:
+            d_row_cells.append(("MATCH 兜底", (ANSI_DIM,)))
+        rows.append(d_row_cells)
 
     if rows:
-        _render_rounded_table(headers, rows, aligns=["l", "l", "l", "l", "l", "l"])
+        _render_rounded_table(
+            headers,
+            rows,
+            aligns=aligns,
+            max_table_width=term_w,
+        )
 
-    g_info = egress_details.get("AI-GEMINI")
+    g_info = egress_details.get("AI-GEMINI") if isinstance(egress_details, dict) else None
     h2_info = g_info.get("h2_keepalive") if isinstance(g_info, dict) else None
-    if not isinstance(h2_info, dict) or not h2_info.get("active"):
+    if not isinstance(h2_info, dict):
+        return
+    if not h2_info.get("active") and not h2_info.get("stopped"):
         return
 
     h2_port = int(h2_info.get("port") or 7895)
@@ -1113,19 +1279,68 @@ def _render_ai_egress_topology(egress_details: dict, gemini_summary: str) -> Non
     )
     act_sess = int(h2_info.get("active_sessions") or 0)
     act_pass = int(h2_info.get("active_passthrough") or 0)
-    leaf_raw = gemini_summary.split("->", 1)[-1].strip() if "->" in gemini_summary else gemini_summary
-    leaf_clean = _strip_flag_chars(leaf_raw) or "AI-GEMINI 节点"
+    h2_stopped = bool(h2_info.get("stopped") or not h2_info.get("active"))
+    bypassed_groups = h2_info.get("bypassed_groups") if isinstance(h2_info.get("bypassed_groups"), dict) else {}
+    h2_bypassed = (not h2_stopped) and bool(h2_info.get("any_bypassed") or h2_info.get("bypassed") or bypassed_groups)
+    routed_target = str(h2_info.get("routed_target") or "AI-GEMINI")
+    ch_routed = int(h2_info.get("channels_routed") or 0)
+    ch_total = int(h2_info.get("channels_total") or 0)
+    h2_iv = float(h2_info.get("h2_ping_interval_sec") or 25.0)
+    ws_iv = float(h2_info.get("ws_ping_interval_sec") or 4.5)
+    h2_iv_str = f"{int(h2_iv)}s" if h2_iv.is_integer() else f"{h2_iv:.1f}s"
+    ws_iv_str = f"{int(ws_iv)}s" if ws_iv.is_integer() else f"{ws_iv:.1f}s"
+    margin_pct = max(0, min(99, round((80.0 - h2_iv) / 80.0 * 100.0)))
+
+    g_leaf_raw = str(g_info.get("leaf") or "") if isinstance(g_info, dict) else ""
+    if g_leaf_raw and g_leaf_raw != "-":
+        leaf_base = _strip_flag_chars(normalize_name(g_leaf_raw)) or g_leaf_raw
+        g_delay = g_info.get("delay") if isinstance(g_info, dict) else None
+        if isinstance(g_delay, int) and delay_state(g_delay) == "ok":
+            leaf_clean = f"{leaf_base} ({g_delay}ms)"
+        else:
+            leaf_clean = leaf_base
+    else:
+        leaf_raw = gemini_summary.split("->", 1)[-1].strip() if "->" in gemini_summary else gemini_summary
+        leaf_clean = _strip_flag_chars(leaf_raw) or "AI-GEMINI 节点"
+    leaf_proto = str(h2_info.get("leaf_protocol") or (g_info.get("protocol") if isinstance(g_info, dict) else "") or "").upper()
+    is_gemini_iepl = bool(g_info.get("is_iepl")) if isinstance(g_info, dict) else False
+    line_short = "IEPL 专线" if is_gemini_iepl else "1X 独立 IP"
+    leaf_sub_text = f"  {leaf_proto} · {line_short}" if leaf_proto else f"  {line_short}"
+
+    ch_meta = f"{ch_routed}/{ch_total}通道 · " if ch_total > 0 else ""
+    sess_meta = (
+        f"{act_sess}活跃/{_format_compact_int(tls_sess)}"
+        if act_sess > 0
+        else f"累计{_format_compact_int(tls_sess)}"
+    )
+    pass_meta = f" · 直通{act_pass}" if act_pass > 0 else ""
+    ping_meta = f"PING {_format_compact_int(h2_pings)}"
+
+    if term_w < 114:
+        print()
+        if h2_stopped:
+            print(f"  {_style('保活网关', ANSI_BOLD)}  {_style(f'○ :{h2_port} 未运行', ANSI_RED)}  (长思考无防断流保护)")
+        elif h2_bypassed:
+            bp_str = ", ".join(f"{k}→{v}" for k, v in bypassed_groups.items()) or f"AI-GEMINI-KEEPALIVE→{routed_target}"
+            print(f"  {_style('保活网关', ANSI_BOLD)}  {_style(f'⚠ :{h2_port} 已被旁路', ANSI_RED)}  ({bp_str})")
+        else:
+            print(
+                f"  {_style('保活网关', ANSI_BOLD)}  {_style(f'● :{h2_port} 正常', ANSI_GREEN)}  "
+                f"H2 {h2_iv_str}/WS {ws_iv_str} (裕度 {margin_pct}%) · {ch_meta}TLS {sess_meta} · {ping_meta}{pass_meta}"
+            )
+        return
 
     w1, w2, w3, w4 = 14, 20, 22, 14
 
     def b(s: str) -> str:
         return _style(s, ANSI_DIM)
 
+    degraded = h2_stopped or h2_bypassed
     arr_top = f"   {_style('HTTP', ANSI_DIM)}    "
-    arr_mid = _style(" ────────▸ ", ANSI_GREEN)
+    arr_mid = _style(" ────────▸ ", ANSI_YELLOW if degraded else ANSI_GREEN)
     arr_bot_1 = f"   {_style(':7890', ANSI_DIM)}   "
     arr_top_2 = f"  {_style('SOCKS5', ANSI_DIM)}   "
-    arr_bot_2 = f"  {_style('1X 专线', ANSI_DIM)}  "
+    arr_bot_2 = f"  {_style('IEPL   ' if is_gemini_iepl else '1X 独立', ANSI_DIM)}  "
     arr_top_3 = f"  {_style('TLS/H2', ANSI_DIM)}   "
     arr_bot_3 = f"  {_style('防断流', ANSI_DIM)}   "
 
@@ -1134,27 +1349,50 @@ def _render_ai_egress_topology(egress_details: dict, gemini_summary: str) -> Non
         f"  {b('╭' + '─' * w1 + '╮')}{arr_top}{b('╭' + '─' * w2 + '╮')}"
         f"{arr_top_2}{b('╭' + '─' * w3 + '╮')}{arr_top_3}{b('╭' + '─' * w4 + '╮')}"
     )
+    gw_title_color = ANSI_RED if h2_stopped else (ANSI_YELLOW if h2_bypassed else ANSI_CYAN)
+    if h2_stopped:
+        gw_sub = "  服务未运行"
+        gw_sub_color = ANSI_RED
+    elif h2_bypassed:
+        gw_sub = "  已被 mihomo 旁路"
+        gw_sub_color = ANSI_RED
+    else:
+        gw_sub = f"  H2 {h2_iv_str} · WS {ws_iv_str}"
+        gw_sub_color = ANSI_GREEN
     print(
-        f"  {b('│')}{_box_cell('  agy 客户端', w1, ANSI_BOLD)}{b('│')}{arr_mid}"
-        f"{b('│')}{_box_cell(f'  H2/WS 保活 :{h2_port}', w2, ANSI_BOLD, ANSI_CYAN)}{b('│')}{arr_mid}"
-        f"{b('│')}{_box_cell('  ' + leaf_clean, w3, ANSI_BOLD, ANSI_GREEN)}{b('│')}{arr_mid}"
-        f"{b('│')}{_box_cell('  Cloud Code', w4, ANSI_BOLD)}{b('│')}"
+        f"  {b('│')}{_box_cell('  agy / AI 端', w1, ANSI_BOLD)}{b('│')}{arr_mid}"
+        f"{b('│')}{_box_cell(f'  H2/WS 保活 :{h2_port}', w2, ANSI_BOLD, gw_title_color)}{b('│')}{arr_mid}"
+        f"{b('│')}{_box_cell('  ' + leaf_clean, w3, ANSI_BOLD, ANSI_YELLOW if is_gemini_iepl else ANSI_GREEN)}{b('│')}{arr_mid}"
+        f"{b('│')}{_box_cell('  AI API 源站', w4, ANSI_BOLD)}{b('│')}"
     )
     print(
-        f"  {b('│')}{_box_cell('  长思考请求', w1, ANSI_DIM)}{b('│')}{arr_bot_1}"
-        f"{b('│')}{_box_cell('  4.5s 注入 PING 帧', w2, ANSI_GREEN)}{b('│')}{arr_bot_2}"
-        f"{b('│')}{_box_cell('  VLESS-WS 独立 IP', w3, ANSI_DIM)}{b('│')}{arr_bot_3}"
-        f"{b('│')}{_box_cell('  Gemini API', w4, ANSI_DIM)}{b('│')}"
+        f"  {b('│')}{_box_cell('  长思考/流式', w1, ANSI_DIM)}{b('│')}{arr_bot_1}"
+        f"{b('│')}{_box_cell(gw_sub, w2, gw_sub_color)}{b('│')}{arr_bot_2}"
+        f"{b('│')}{_box_cell(leaf_sub_text, w3, ANSI_DIM)}{b('│')}{arr_bot_3}"
+        f"{b('│')}{_box_cell('  Cloud Code', w4, ANSI_DIM)}{b('│')}"
     )
     print(
         f"  {b('╰' + '─' * w1 + '╯')}           {b('╰' + '─' * 9 + '┬' + '─' * 10 + '╯')}"
         f"           {b('╰' + '─' * w3 + '╯')}           {b('╰' + '─' * w4 + '╯')}"
     )
-    gauge = _style("█" * 15, ANSI_GREEN) + _style("░", ANSI_DIM)
-    sess_meta = f"TLS接管 {act_sess}活跃/累计{tls_sess} 会话" if act_sess > 0 else f"TLS接管 {tls_sess} 会话"
-    pass_meta = f" · 旧进程直通 {act_pass}活跃" if act_pass > 0 else ""
-    meta = _style(f"(4.5s 心跳 vs 80s 断流阈值 · {sess_meta} · 已发 PING ×{h2_pings}{pass_meta})", ANSI_DIM)
-    print(f"{' ' * 39}{b('╰──▸')} 保活裕度  [{gauge}] 94%  {meta}")
+    if h2_stopped:
+        warn_gauge = _style("░" * 10, ANSI_RED)
+        warn_meta = _style(f"(:{h2_port} 保活服务未运行，长思考无防断流保护)", ANSI_RED)
+        print(f"{' ' * 39}{b('╰──▸')} 保活状态 [{warn_gauge}] 0% {warn_meta}")
+    elif h2_bypassed:
+        warn_gauge = _style("░" * 10, ANSI_RED)
+        bp_desc = (
+            ", ".join(f"{k}→{v}" for k, v in bypassed_groups.items())
+            if bypassed_groups
+            else f"AI-GEMINI-KEEPALIVE→{routed_target}"
+        )
+        warn_meta = _style(f"({bp_desc}，未经过 :{h2_port})", ANSI_YELLOW)
+        print(f"{' ' * 39}{b('╰──▸')} 保活状态 [{warn_gauge}] 0% {warn_meta}")
+    else:
+        filled_g = max(1, min(8, round(margin_pct / 100.0 * 8)))
+        gauge = _style("█" * filled_g, ANSI_GREEN) + _style("░" * (8 - filled_g), ANSI_DIM)
+        meta = _style(f"(H2 {h2_iv_str} · {ch_meta}TLS {sess_meta} · {ping_meta}{pass_meta})", ANSI_DIM)
+        print(f"{' ' * 39}{b('╰──▸')} 保活裕度 [{gauge}] {margin_pct}% {meta}")
 
 
 def _render_scheduler_section(scheduler: dict) -> None:
@@ -1172,28 +1410,58 @@ def _render_scheduler_section(scheduler: dict) -> None:
 
     if tasks:
         active_n = sum(1 for t in tasks if t.get("active"))
+        degraded_n = sum(1 for t in tasks if t.get("degraded"))
         total_n = len(tasks)
         print()
-        _print_section(f"调度系统 ({active_n}/{total_n} 运行中 · {mode_tag})")
-        headers = ["任务", "状态", "周期", "上次运行", "周期相位", "下次触发", "最近结果"]
+        deg_tag = f" · {degraded_n} 异常" if degraded_n else ""
+        _print_section(f"调度系统 ({active_n}/{total_n} 运行中{deg_tag} · {mode_tag})")
+        term_w = _status_terminal_width()
+        compact_sched = term_w < 104
+        headers = (
+            ["任务", "状态", "周期", "上次运行", "下次触发", "最近结果"]
+            if compact_sched
+            else ["任务", "状态", "周期", "上次运行", "周期相位", "下次触发", "最近结果"]
+        )
+        sched_aligns = ["l", "l", "l", "r", "r", "l"] if compact_sched else ["l", "l", "l", "r", "l", "r", "l"]
         rows: list[list[TableCell]] = []
         for task in tasks:
             is_act = bool(task.get("active"))
-            state_cell = ("● 运行中", (ANSI_GREEN,)) if is_act else ("○ 未运行", (ANSI_RED,))
+            is_deg = bool(task.get("degraded"))
+            if not is_act:
+                state_cell: TableCell = ("○ 停用", (ANSI_RED,))
+            elif is_deg:
+                state_cell = ("⚠ 旁路", (ANSI_YELLOW,))
+            else:
+                state_cell = ("● 正常", (ANSI_GREEN,))
+            interval_str = str(task.get("interval") or "-")
             last_str = _format_sched_duration(task.get("last_ago_sec"), suffix="前")
-            next_str = _format_sched_duration(task.get("next_in_sec"), suffix="后") if is_act else "-"
-            rows.append(
+            if interval_str == "常驻":
+                next_str = "常驻" if is_act else "-"
+                next_color: tuple[str, ...] = (ANSI_CYAN,) if is_act and not is_deg else (ANSI_DIM,)
+            else:
+                next_str = _format_sched_duration(task.get("next_in_sec"), suffix="后") if is_act else "-"
+                next_color = (ANSI_GREEN,) if is_act and next_str != "-" else (ANSI_DIM,)
+            row_cells: list[TableCell] = [
+                (str(task.get("name") or "-"), (ANSI_BOLD,)),
+                state_cell,
+                (interval_str, (ANSI_CYAN,)),
+                (last_str, ()),
+            ]
+            if not compact_sched:
+                row_cells.append(_sched_phase_bar(task))
+            row_cells.extend(
                 [
-                    (str(task.get("name") or "-"), (ANSI_BOLD,)),
-                    state_cell,
-                    (str(task.get("interval") or "-"), (ANSI_CYAN,)),
-                    (last_str, ()),
-                    _sched_phase_bar(task),
-                    (next_str, (ANSI_GREEN,) if is_act and next_str != "-" else (ANSI_DIM,)),
-                    (str(task.get("summary") or "-"), ()),
+                    (next_str, next_color),
+                    (str(task.get("summary") or "-"), (ANSI_YELLOW,) if is_deg else ()),
                 ]
             )
-        _render_rounded_table(headers, rows, aligns=["l", "l", "l", "r", "l", "r", "l"])
+            rows.append(row_cells)
+        _render_rounded_table(
+            headers,
+            rows,
+            aligns=sched_aligns,
+            max_table_width=term_w,
+        )
         return
 
     daemon_ok = bool(scheduler.get("daemon_ok"))
@@ -1219,6 +1487,7 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
         gemini_summary = "-"
         claude_summary = "-"
         groups_map: dict = {}
+        raw_connections: list[dict[str, Any]] | None = None
         try:
             groups_map = QueryService(paths).get_ai_status_groups()
             route = _resolve_ai_route(groups_map)
@@ -1231,21 +1500,61 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
                 claude_summary = str(route["claude_summary"])
         except APIUnavailableError:
             pass
+        if api_text == "可访问":
+            try:
+                conns_payload = APIBackend(paths).get_connections()
+                conns_raw = conns_payload.get("connections") if isinstance(conns_payload, dict) else []
+                raw_connections = [c for c in conns_raw if isinstance(c, dict)] if isinstance(conns_raw, list) else []
+            except Exception:
+                raw_connections = None
+        default_egress: dict[str, Any] | None = None
         try:
-            from .services.telemetry import collect_ai_egress_deep_status, collect_scheduler_telemetry
+            from .services.telemetry import (
+                collect_ai_egress_deep_status,
+                collect_default_egress_status,
+                collect_scheduler_telemetry,
+            )
 
-            scheduler = collect_scheduler_telemetry(paths)
+            scheduler = collect_scheduler_telemetry(paths, groups_map=groups_map or None)
             egress_details = (
-                collect_ai_egress_deep_status(paths, groups_map=groups_map, scheduler=scheduler)
+                collect_ai_egress_deep_status(
+                    paths,
+                    groups_map=groups_map,
+                    scheduler=scheduler,
+                    raw_connections=raw_connections,
+                )
                 if api_text == "可访问" and groups_map
                 else {}
+            )
+            default_egress = (
+                collect_default_egress_status(
+                    paths,
+                    groups_map=groups_map,
+                    raw_connections=raw_connections,
+                )
+                if api_text == "可访问" and groups_map
+                else None
             )
         except Exception:
             scheduler = {"configured": False}
             egress_details = {}
+            default_egress = None
 
+    sub_entries = display_entries(paths)
     recommended_actions: list[str] = []
     warnings: list[str] = []
+    extra_warnings: list[str] = []
+    extra_actions: list[str] = []
+
+    def _add_extra_warning(msg: str, action: str | None = None) -> None:
+        warnings.append(msg)
+        extra_warnings.append(msg)
+        if action:
+            if action not in recommended_actions:
+                recommended_actions.append(action)
+            if action not in extra_actions:
+                extra_actions.append(action)
+
     if not snapshot.runtime_ready:
         warnings.append("运行配置尚未生成")
         recommended_actions.append("cproxy render")
@@ -1259,13 +1568,71 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
         warnings.append("Mihomo API 不可访问")
         recommended_actions.append("cproxy logs --lines 100")
 
+    gemini_detail = egress_details.get("AI-GEMINI")
+    h2_detail = gemini_detail.get("h2_keepalive") if isinstance(gemini_detail, dict) else None
+    if isinstance(h2_detail, dict):
+        if h2_detail.get("stopped"):
+            start_cmd = (
+                "systemctl --user start cproxy-h2-keepalive.service"
+                if scheduler.get("scheduler_mode") == "systemd-timer"
+                else "cproxy h2-keepalive"
+            )
+            _add_extra_warning(
+                f"H2 保活网关 (:{int(h2_detail.get('port') or 7895)}) 未运行，长思考无防断流保护",
+                start_cmd,
+            )
+        elif h2_detail.get("any_bypassed") or h2_detail.get("bypassed"):
+            bp_map = h2_detail.get("bypassed_groups") if isinstance(h2_detail.get("bypassed_groups"), dict) else {}
+            bp_label = ", ".join(bp_map.keys()) if bp_map else "AI-GEMINI-KEEPALIVE"
+            restart_cmd = (
+                "systemctl --user restart cproxy-h2-keepalive.service"
+                if scheduler.get("scheduler_mode") == "systemd-timer"
+                else "cproxy h2-keepalive"
+            )
+            _add_extra_warning(
+                f"H2 保活网关 (:{int(h2_detail.get('port') or 7895)}) 已被 mihomo 旁路 ({bp_label})，长思考可能断流",
+                restart_cmd,
+            )
+
+    if isinstance(default_egress, dict) and default_egress.get("alive") is False:
+        d_grp = str(default_egress.get("group") or "默认出口")
+        d_leaf = normalize_name(str(default_egress.get("leaf") or "-"))
+        d_sw = str(default_egress.get("switch_group") or d_grp)
+        _add_extra_warning(
+            f"默认出口 {d_grp} 当前节点 {d_leaf} 不可用（可能影响常规代理与 DNS 解析）",
+            f"cproxy switch {d_sw}",
+        )
+
+    for gname, ginfo in egress_details.items():
+        if not isinstance(ginfo, dict):
+            continue
+        verdict = str(ginfo.get("verdict") or "")
+        if ginfo.get("alive") is False or verdict in ("dead", "geo_blocked"):
+            leaf_disp = normalize_name(str(ginfo.get("leaf") or "-"))
+            _add_extra_warning(
+                f"AI 出口 {gname} 当前节点 {leaf_disp} 状态异常 ({verdict or '离线'})",
+                "cproxy ai-watch",
+            )
+
+    now_ts = int(time.time())
+    for label, usage in sub_entries:
+        if usage.expire and usage.expire < now_ts:
+            _add_extra_warning(f"订阅「{label}」已过期", "cproxy refresh")
+        elif usage.remaining is not None and usage.remaining <= LOW_QUOTA_FAIL_BYTES:
+            gb = usage.remaining / (1024**3)
+            _add_extra_warning(f"订阅「{label}」剩余流量极低 ({gb:.2f} GB)", "cproxy refresh")
+        elif usage.remaining is not None and usage.remaining < LOW_QUOTA_WARN_BYTES:
+            gb = usage.remaining / (1024**3)
+            _add_extra_warning(f"订阅「{label}」剩余流量偏低 ({gb:.2f} GB)")
+
+    conn_count = len(raw_connections) if raw_connections is not None else (
+        _connection_count(paths) if api_text == "可访问" else None
+    )
+
     if json_output:
         metrics = collect_runtime_metrics(paths, snapshot.pid)
         traffic = _today_traffic_summary(paths)
-        subscriptions = [
-            {"label": label, **usage.to_dict()}
-            for label, usage in display_entries(paths)
-        ]
+        subscriptions = [{"label": label, **usage.to_dict()} for label, usage in sub_entries]
         emit_json(
             "status",
             {
@@ -1284,7 +1651,7 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
                 "ai_gemini_route": gemini_summary,
                 "ai_claude_route": claude_summary,
                 "metrics": {
-                    "connections": _connection_count(paths) if api_text == "可访问" else None,
+                    "connections": conn_count,
                     "uptime_seconds": metrics.uptime_seconds,
                     "memory_bytes": metrics.memory_bytes,
                     "log_bytes": metrics.log_bytes,
@@ -1293,6 +1660,7 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
                 "subscriptions": subscriptions,
                 "scheduler": scheduler,
                 "egress": egress_details,
+                "default_egress": default_egress,
             },
             ok=not warnings,
             warnings=warnings,
@@ -1317,7 +1685,7 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
             print(f"今日流量: down={total_down} up={total_up}")
             print(f"今日代理: down={traffic['proxy_download']} up={traffic['proxy_upload']}")
             print(f"今日直连: down={traffic['direct_download']} up={traffic['direct_upload']}")
-        for label, usage in display_entries(paths):
+        for label, usage in sub_entries:
             print(
                 f"订阅 {label}: upload={usage.upload} download={usage.download}"
                 f" total={usage.total} expire={usage.expire} updated_at={usage.updated_at}"
@@ -1334,8 +1702,6 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
     print(_section_rule())
 
     metrics = collect_runtime_metrics(paths, snapshot.pid)
-    # API 已知不可达时不再试一次——否则白白多等一个 api-timeout（默认 2s）
-    connections = _connection_count(paths) if api_text == "可访问" else None
 
     proc_parts: list[str] = []
     if snapshot.pid:
@@ -1349,8 +1715,8 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
     proc_suffix = f"  {_style('(' + ' · '.join(proc_parts) + ')', ANSI_DIM)}" if proc_parts else ""
 
     api_parts = [f"控制器 {snapshot.controller}", f"端口 {snapshot.port}"]
-    if connections is not None:
-        api_parts.append(f"连接 {connections}")
+    if conn_count is not None:
+        api_parts.append(f"连接 {conn_count}")
     api_suffix = f"  {_style('(' + ' · '.join(api_parts) + ')', ANSI_DIM)}"
 
     src_short = _shorten_path(snapshot.source_config, _STATUS_PATH_WIDTH)
@@ -1368,17 +1734,20 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
     _render_kv(core_rows)
 
     print()
-    _print_section("AI 出口与看护")
-    ai_rows: list[tuple[str, str]] = [
-        ("AI 路由", ai_mode),
-        ("通用出口", _accent(ai_summary)),
-    ]
-    if gemini_summary != "-":
-        ai_rows.append(("Gemini", _accent(gemini_summary)))
-    if claude_summary != "-":
-        ai_rows.append(("Claude", _accent(claude_summary)))
-    _render_kv(ai_rows)
-    _render_ai_egress_topology(egress_details, gemini_summary)
+    _print_section("出口与看护")
+    if egress_details or default_egress:
+        _render_kv([("AI 路由", ai_mode)])
+        _render_ai_egress_topology(egress_details, gemini_summary, default_egress=default_egress)
+    else:
+        ai_rows: list[tuple[str, str]] = [
+            ("AI 路由", ai_mode),
+            ("通用出口", _accent(ai_summary)),
+        ]
+        if gemini_summary != "-":
+            ai_rows.append(("Gemini", _accent(gemini_summary)))
+        if claude_summary != "-":
+            ai_rows.append(("Claude", _accent(claude_summary)))
+        _render_kv(ai_rows)
 
     _render_scheduler_section(scheduler)
 
@@ -1389,7 +1758,7 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
         _render_traffic_totals(traffic)
         _render_process_traffic(_today_process_traffic(paths, process_top))
 
-    _render_subscription_info(display_entries(paths))
+    _render_subscription_info(sub_entries)
 
     if not snapshot.running and api_text == "可访问":
         print()
@@ -1407,6 +1776,14 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
         print()
         _print_section("建议操作")
         print("执行 cproxy logs --lines 100 查看 API 不可访问原因。")
+
+    if extra_warnings:
+        print()
+        _print_section("异常与建议")
+        for msg in extra_warnings:
+            print(f"  {_style('!', ANSI_YELLOW, ANSI_BOLD)} {msg}")
+        if extra_actions:
+            print(f"  {_style('建议:', ANSI_DIM)} " + " ; ".join(_accent(cmd) for cmd in extra_actions))
     return 0
 
 

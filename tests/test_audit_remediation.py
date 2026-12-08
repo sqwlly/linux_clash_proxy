@@ -154,6 +154,8 @@ def test_h2_keepalive_rejects_non_allowlisted_connect_and_has_ca_name_constraint
             for req in (
                 b"CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n",
                 b"CONNECT api.anthropic.com:8443 HTTP/1.1\r\nHost: api.anthropic.com:8443\r\n\r\n",
+                b"CONNECT cp.cloudflare.com:443 HTTP/1.1\r\nHost: cp.cloudflare.com:443\r\n\r\n",
+                b"CONNECT evil.example.com:80 HTTP/1.1\r\nHost: evil.example.com:80\r\n\r\n",
             ):
                 r, w = await asyncio.open_connection("127.0.0.1", port)
                 w.write(req)
@@ -167,6 +169,251 @@ def test_h2_keepalive_rejects_non_allowlisted_connect_and_has_ca_name_constraint
             await server.wait_closed()
 
     asyncio.run(_check_connect_acl())
+
+
+def test_h2_keepalive_serves_mihomo_connect_generate204_locally_without_upstream(tmp_path: Path):
+    """验证 mihomo `type: http` 出站的 `CONNECT cp.cloudflare.com:80` + 双次 `HEAD /generate_204`
+    （unified-delay）在本地零上游拨号直接返回 204，且隧道内拒绝非 generate_204 路径。
+    """
+    tls_dir = tmp_path / "tls"
+    h2_mod.ensure_local_ca_and_leaf_cert(tls_dir, install_system_trust=False)
+
+    async def _check() -> None:
+        # upstream_port=1 不可达，证明探活完全在本地闭环、绝不依赖 mihomo / CyberGuard 上游
+        proxy = h2_mod.H2KeepaliveProxy(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            upstream_host="127.0.0.1",
+            upstream_port=1,
+            tls_dir=tls_dir,
+            install_system_trust=False,
+        )
+        server = await asyncio.start_server(proxy.handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            # 1. mihomo unified-delay: CONNECT cp.cloudflare.com:80 后连续两次 HEAD /generate_204
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(
+                b"CONNECT cp.cloudflare.com:80 HTTP/1.1\r\n"
+                b"Host: cp.cloudflare.com:80\r\n"
+                b"Proxy-Connection: Keep-Alive\r\n\r\n"
+            )
+            await w.drain()
+            est = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), timeout=3.0)
+            assert est.startswith(b"HTTP/1.1 200 Connection Established")
+
+            for _ in range(2):
+                w.write(b"HEAD /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\n\r\n")
+                await w.drain()
+                resp = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), timeout=3.0)
+                assert resp.startswith(b"HTTP/1.1 204 No Content")
+            w.close()
+            await w.wait_closed()
+
+            # 2. 隧道内非 generate_204 路径必须返回 403 Forbidden（不得放行或拨号上游）
+            r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+            w2.write(b"CONNECT cp.cloudflare.com:80 HTTP/1.1\r\nHost: cp.cloudflare.com:80\r\n\r\n")
+            await w2.drain()
+            est2 = await asyncio.wait_for(r2.readuntil(b"\r\n\r\n"), timeout=3.0)
+            assert est2.startswith(b"HTTP/1.1 200 Connection Established")
+
+            w2.write(b"GET /admin HTTP/1.1\r\nHost: cp.cloudflare.com\r\n\r\n")
+            await w2.drain()
+            resp2 = await asyncio.wait_for(r2.readuntil(b"\r\n\r\n"), timeout=3.0)
+            assert resp2.startswith(b"HTTP/1.1 403 Forbidden")
+            w2.close()
+            await w2.wait_closed()
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_check())
+
+
+def test_status_telemetry_detects_h2_keepalive_bypass_state(tmp_path: Path, monkeypatch):
+    from cproxy.backend.models import ProxyGroup
+    from cproxy.services.telemetry import collect_ai_egress_deep_status
+
+    paths = _make_paths(tmp_path)
+    monkeypatch.setattr(h2_mod, "is_h2_keepalive_running", lambda *_a, **_kw: True)
+    monkeypatch.setattr(h2_mod, "load_h2_keepalive_stats", lambda *_a, **_kw: {"h2_sessions": 5, "pings_sent": 10})
+    monkeypatch.setattr("cproxy.services.telemetry.APIBackend.get_connections", lambda self: {"connections": []})
+
+    base_groups = {
+        "AI-GEMINI": ProxyGroup(name="AI-GEMINI", type="Fallback", current="DE-01", candidates=["DE-01", "UK-01"]),
+    }
+
+    bypassed_groups = {
+        **base_groups,
+        "AI-GEMINI-KEEPALIVE": ProxyGroup(
+            name="AI-GEMINI-KEEPALIVE",
+            type="Fallback",
+            current="AI-GEMINI",
+            candidates=["H2-KEEPALIVE", "AI-GEMINI"],
+        ),
+    }
+    deep_bypassed = collect_ai_egress_deep_status(
+        paths, groups_map=bypassed_groups, scheduler={"configured": False}
+    )
+    assert deep_bypassed["AI-GEMINI"]["h2_keepalive"]["bypassed"] is True
+    assert deep_bypassed["AI-GEMINI"]["h2_keepalive"]["routed"] is False
+    assert deep_bypassed["AI-GEMINI"]["h2_keepalive"]["routed_target"] == "AI-GEMINI"
+
+    routed_groups = {
+        **base_groups,
+        "AI-GEMINI-KEEPALIVE": ProxyGroup(
+            name="AI-GEMINI-KEEPALIVE",
+            type="Fallback",
+            current="H2-KEEPALIVE",
+            candidates=["H2-KEEPALIVE", "AI-GEMINI"],
+        ),
+    }
+    deep_routed = collect_ai_egress_deep_status(
+        paths, groups_map=routed_groups, scheduler={"configured": False}
+    )
+    assert deep_routed["AI-GEMINI"]["h2_keepalive"]["bypassed"] is False
+    assert deep_routed["AI-GEMINI"]["h2_keepalive"]["routed"] is True
+    assert deep_routed["AI-GEMINI"]["h2_keepalive"]["routed_target"] == "H2-KEEPALIVE"
+
+
+def test_status_truth_telemetry_pool_alive_default_egress_and_stopped_keepalive(
+    tmp_path: Path, monkeypatch, capsys
+):
+    from cproxy import cli_render
+    from cproxy.backend.models import ProxyGroup
+    from cproxy.config import runtime_file
+    from cproxy.services.telemetry import (
+        collect_ai_egress_deep_status,
+        collect_default_egress_status,
+        collect_scheduler_telemetry,
+    )
+
+    paths = _make_paths(tmp_path)
+    rt = runtime_file(paths)
+    rt.parent.mkdir(parents=True, exist_ok=True)
+    rt.write_text("rules:\n  - DOMAIN-SUFFIX,google.com,AI-GEMINI\n  - MATCH,CyberGuard\n", encoding="utf-8")
+
+    # 1. 候选池真实 alive 计数 + 死节点踢出首选备选 + 默认出口 MATCH 链路离线检出
+    groups = {
+        "AI-MANUAL": ProxyGroup(
+            name="AI-MANUAL",
+            type="Fallback",
+            current="US-01",
+            candidates=["US-01", "DEAD-01", "UK-01"],
+            alive=True,
+        ),
+        "AI-GEMINI": ProxyGroup(
+            name="AI-GEMINI",
+            type="Fallback",
+            current="DE-01",
+            candidates=["DE-01", "DEAD-02"],
+            alive=True,
+        ),
+        "AI-CLAUDE": ProxyGroup(
+            name="AI-CLAUDE",
+            type="Fallback",
+            current="FR-01",
+            candidates=["FR-01"],
+            alive=True,
+        ),
+        "AI-MANUAL-KEEPALIVE": ProxyGroup(
+            name="AI-MANUAL-KEEPALIVE",
+            type="Fallback",
+            current="H2-KEEPALIVE",
+            candidates=["H2-KEEPALIVE", "AI-MANUAL"],
+        ),
+        "AI-GEMINI-KEEPALIVE": ProxyGroup(
+            name="AI-GEMINI-KEEPALIVE",
+            type="Fallback",
+            current="H2-KEEPALIVE",
+            candidates=["H2-KEEPALIVE", "AI-GEMINI"],
+        ),
+        "AI-CLAUDE-KEEPALIVE": ProxyGroup(
+            name="AI-CLAUDE-KEEPALIVE",
+            type="Fallback",
+            current="AI-CLAUDE",  # 模拟单通道被旁路
+            candidates=["H2-KEEPALIVE", "AI-CLAUDE"],
+        ),
+        "US-01": ProxyGroup(name="US-01", type="Vless", current="-", candidates=[], alive=True, delay=180),
+        "UK-01": ProxyGroup(name="UK-01", type="Vless", current="-", candidates=[], alive=True, delay=210),
+        "DE-01": ProxyGroup(name="DE-01", type="Trojan", current="-", candidates=[], alive=True, delay=230),
+        "FR-01": ProxyGroup(name="FR-01", type="Vless", current="-", candidates=[], alive=True, delay=240),
+        "DEAD-01": ProxyGroup(name="DEAD-01", type="Vless", current="-", candidates=[], alive=False, delay=None),
+        "DEAD-02": ProxyGroup(name="DEAD-02", type="Vless", current="-", candidates=[], alive=False, delay=None),
+        "CyberGuard": ProxyGroup(
+            name="CyberGuard", type="Selector", current="日本", candidates=["日本", "自动选择"], alive=True
+        ),
+        "日本": ProxyGroup(
+            name="日本", type="Selector", current="JP-DEAD", candidates=["JP-DEAD", "JP-OK"], alive=True
+        ),
+        "JP-DEAD": ProxyGroup(name="JP-DEAD", type="Vless", current="-", candidates=[], alive=False, delay=None),
+    }
+
+    monkeypatch.setattr(h2_mod, "is_h2_keepalive_running", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        h2_mod,
+        "load_h2_keepalive_stats",
+        lambda *_a, **_kw: {"h2_sessions": 1200, "pings_sent": 3400, "active_sessions": 2, "updated_at": 1700000000.0},
+    )
+
+    sched = collect_scheduler_telemetry(paths, now=1700000010.0, groups_map=groups)
+    h2_task = next(t for t in sched["tasks"] if t["name"] == "h2-keepalive")
+    assert h2_task["interval"] == "常驻"
+    assert h2_task["next_in_sec"] is None
+    assert h2_task["degraded"] is True  # AI-CLAUDE-KEEPALIVE 被旁路
+    assert "2/3" in h2_task["summary"]
+
+    deep = collect_ai_egress_deep_status(paths, groups_map=groups, scheduler=sched, raw_connections=[])
+    assert deep["AI-MANUAL"]["pool_size"] == 3
+    assert deep["AI-MANUAL"]["dead_count"] == 1
+    assert deep["AI-MANUAL"]["healthy_count"] == 2
+    assert deep["AI-MANUAL"]["next_candidates"][0] == "UK-01"
+    assert deep["AI-MANUAL"]["keepalive_state"] == "active"
+    assert deep["AI-CLAUDE"]["keepalive_state"] == "bypassed"
+    assert deep["AI-GEMINI"]["h2_keepalive"]["any_bypassed"] is True
+    assert deep["AI-GEMINI"]["h2_keepalive"]["h2_ping_interval_sec"] == h2_mod.H2_PING_INTERVAL_SEC
+    assert deep["AI-GEMINI"]["h2_keepalive"]["leaf_protocol"] == "Trojan"
+
+    default_egress = collect_default_egress_status(
+        paths,
+        groups_map=groups,
+        raw_connections=[{"chains": ["JP-DEAD", "日本", "CyberGuard"]}],
+    )
+    assert default_egress is not None
+    assert default_egress["group"] == "CyberGuard"
+    assert default_egress["leaf"] == "JP-DEAD"
+    assert default_egress["switch_group"] == "日本"
+    assert default_egress["alive"] is False
+    assert default_egress["active_connections"] == 1
+
+    # 2. 渲染检查：含默认出口离线、真实协议 TROJAN、不出现旧版硬编码 VLESS-WS / 94%
+    monkeypatch.setenv("CPROXY_COLOR", "never")
+    monkeypatch.setattr(cli_render, "_status_terminal_width", lambda: 120)
+    cli_render._render_ai_egress_topology(deep, "AI-GEMINI -> DE-01 (230ms)", default_egress=default_egress)
+    out = capsys.readouterr().out
+    assert "默认出口" in out
+    assert "✖ 离线" in out
+    assert "CyberGuard → 日本" in out
+    assert "TROJAN" in out
+    assert "VLESS-WS" not in out
+    assert "94%" not in out
+    assert "AI-CLAUDE-KEEPALIVE→AI-CLAUDE" in out
+
+    # 3. 窄终端 (<104 列) 自动降级为单行保活摘要且不崩溃
+    monkeypatch.setattr(cli_render, "_status_terminal_width", lambda: 80)
+    cli_render._render_ai_egress_topology(deep, "AI-GEMINI -> DE-01 (230ms)", default_egress=default_egress)
+    narrow_out = capsys.readouterr().out
+    assert "保活网关" in narrow_out
+    assert "已被旁路" in narrow_out
+
+    # 4. h2-keepalive 停机时不再静默消失，调度表标停用、egress 标 stopped
+    monkeypatch.setattr(h2_mod, "is_h2_keepalive_running", lambda *_a, **_kw: False)
+    sched_stopped = collect_scheduler_telemetry(paths, now=1700000010.0, groups_map=groups)
+    h2_stopped = next(t for t in sched_stopped["tasks"] if t["name"] == "h2-keepalive")
+    assert h2_stopped["active"] is False
+    deep_stopped = collect_ai_egress_deep_status(paths, groups_map=groups, scheduler=sched_stopped, raw_connections=[])
+    assert deep_stopped["AI-GEMINI"]["keepalive_state"] == "stopped"
+    assert deep_stopped["AI-GEMINI"]["h2_keepalive"]["stopped"] is True
 
 
 def test_ai_claude_registry_cli_defaults_completion_flush_traffic_and_prompt(tmp_path: Path, monkeypatch):
