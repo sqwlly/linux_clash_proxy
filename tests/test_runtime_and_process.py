@@ -815,6 +815,8 @@ rules:
   - DOMAIN-SUFFIX,anthropic.com,PROXY
   - DOMAIN-SUFFIX,meta.ai,PROXY
   - DOMAIN-KEYWORD,claude,PROXY
+  - DOMAIN-SUFFIX,challenges.cloudflare.com,AI-MANUAL
+  - DOMAIN-SUFFIX,challenges.cloudflare.com,SSRDOG
   - DOMAIN-SUFFIX,cursor.sh,DIRECT
   - DOMAIN,safebrowsing.googleapis.com,DIRECT
   - GEOIP,CN,DIRECT
@@ -881,7 +883,9 @@ rules:
     assert "DOMAIN-SUFFIX,featuregates.org,AI-MANUAL" in rules
     assert "DOMAIN-SUFFIX,chatgpt.livekit.cloud,AI-MANUAL" in rules
     assert "DOMAIN,openai-api.arkoselabs.com,AI-MANUAL" in rules
-    assert "DOMAIN-SUFFIX,challenges.cloudflare.com,AI-MANUAL" in rules
+    assert "DOMAIN-SUFFIX,challenges.cloudflare.com,AI-MANUAL" not in rules
+    assert "DOMAIN-SUFFIX,challenges.cloudflare.com,SSRDOG" in rules
+    assert "PROCESS-NAME,ChatGPT.exe,AI-MANUAL" in rules
     assert "DOMAIN-SUFFIX,google.com,AI-GEMINI" in rules
     assert "DOMAIN-SUFFIX,googleapis.com,AI-GEMINI" in rules
     assert "DOMAIN-KEYWORD,antigravity,AI-GEMINI" in rules

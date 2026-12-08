@@ -90,7 +90,6 @@ AI_DOMAINS = frozenset((
     "sora.com", "anthropic.com", "claude.ai", "claude.com", "claudeusercontent.com",
     "x.ai", "grok.com", "openai.azure.com", "githubcopilot.com",
     "meta.ai", "llama.com", "meta.com",
-    "challenges.cloudflare.com",
     "google.com", "googleapis.com", "googleusercontent.com", "gstatic.com",
     "google.dev", "appspot.com", "goog", "gemini.google.com", "aistudio.google.com",
     "ai.google.dev", "generativelanguage.googleapis.com", "cdn.auth0.com",
@@ -1832,8 +1831,6 @@ class RuntimeBackend:
             f"DOMAIN-SUFFIX,meta.com,{AI_MANUAL_GROUP}",
             f"DOMAIN-SUFFIX,openai.azure.com,{AI_MANUAL_GROUP}",
             f"DOMAIN-SUFFIX,githubcopilot.com,{AI_MANUAL_GROUP}",
-            # 人机验证与通用 AI 出口保持一致
-            f"DOMAIN-SUFFIX,challenges.cloudflare.com,{AI_MANUAL_GROUP}",
         ]
         mainland_direct = ["GEOIP,CN,DIRECT,no-resolve"]
         rules = data.get("rules") or []
@@ -1863,6 +1860,8 @@ class RuntimeBackend:
             f"DOMAIN-SUFFIX,claude.ai,{AI_MANUAL_GROUP}",
             f"DOMAIN-SUFFIX,claude.com,{AI_MANUAL_GROUP}",
             f"DOMAIN-SUFFIX,claudeusercontent.com,{AI_MANUAL_GROUP}",
+            # Cloudflare 验证由所有网站共享，不能全局绑死 AI 出口；AI 桌面/CLI 进程已有专属规则
+            f"DOMAIN-SUFFIX,challenges.cloudflare.com,{AI_MANUAL_GROUP}",
             h2_keepalive_rule,
             codex_keepalive_rule,
             claude_keepalive_rule,

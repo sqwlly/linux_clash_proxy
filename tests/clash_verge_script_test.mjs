@@ -81,6 +81,8 @@ const fullCfg = {
   "proxy-groups": [{ name: "Proxy", type: "select", proxies: ["🇭🇰 Hong Kong 01"] }],
   rules: [
     "DOMAIN-SUFFIX,anthropic.com,Proxy,no-resolve",
+    "DOMAIN-SUFFIX,challenges.cloudflare.com,AI-MANUAL",
+    "DOMAIN-SUFFIX,challenges.cloudflare.com,Proxy",
     "GEOIP,CN,DIRECT",
     "MATCH,Proxy",
   ],
@@ -100,6 +102,9 @@ assert.ok(rules.includes("GEOIP,CN,DIRECT,no-resolve"));
 assert.ok(rules.indexOf("GEOIP,CN,DIRECT,no-resolve") < rules.indexOf("MATCH,Proxy"));
 assert.ok(!rules.includes("DOMAIN-SUFFIX,anthropic.com,Proxy,no-resolve"));
 assert.ok(rules.includes("DOMAIN-SUFFIX,anthropic.com,AI-CLAUDE"));
+assert.ok(!rules.includes("DOMAIN-SUFFIX,challenges.cloudflare.com,AI-MANUAL"));
+assert.ok(rules.includes("DOMAIN-SUFFIX,challenges.cloudflare.com,Proxy"));
+assert.ok(rules.includes("PROCESS-NAME,ChatGPT.exe,AI-MANUAL"));
 
 const idxClaude = rules.indexOf("DOMAIN-SUFFIX,anthropic.com,AI-CLAUDE");
 const idxPytorch = rules.indexOf("DOMAIN-SUFFIX,pytorch.org,DIRECT");
