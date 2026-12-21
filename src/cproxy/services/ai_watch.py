@@ -964,11 +964,12 @@ _AGY_EXEC_TRANSPORT_MARKERS = (
     "i/o timeout",
     "io timeout",
 )
-# 仅匹配 [WE] 级别且来自 RPC/执行器/状态轮询源码（errorreport.go / code_assist_client.go / poll.go / run.go）的真实地区报错，
+# 仅匹配 [WE] 级别且来自 RPC/执行器/状态轮询/AICode 源码
+# （errorreport.go / code_assist_client.go / poll.go / run.go / aicode*.go）的真实地区报错，
 # 严格排除 I 级别及 input_loop.go（避免用户在对话框粘贴报错文本被误判为真实门禁触发）。
 _AGY_GEO_BLOCK_RE = re.compile(
     _AGY_WARN_ERR_PREFIX
-    + r"\d+\s+(errorreport|code_assist_client|poll|run)\.go:\d+\]\s+(.*(?:"
+    + r"\d+\s+(errorreport|code_assist_client|poll|run|aicode(?:_[a-z0-9]+)?)\.go:\d+\]\s+(.*(?:"
     + r"User location is not supported for the API use"
     + r"|LOCATION_NOT_ELIGIBLE"
     + r"|Your location is not eligible for this service"
@@ -1243,12 +1244,14 @@ def detect_recent_agy_geo_block(
 ) -> tuple[bool, float, str]:
     """扫描近期活跃的 agy `cli-*.log` 与 IDE `language_server*.log` 尾部，检测 Google 地区限制报错。
 
-    覆盖两类真实触发源（严格限定 `[WE]` 级别与 `errorreport.go` / `code_assist_client.go` / `run.go`，
+    覆盖两类真实触发源（严格限定 `[WE]` 级别与 `errorreport.go` / `code_assist_client.go` / `poll.go` / `run.go` / `aicode*.go`，
     绝不匹配 `I` 级别或 `input_loop.go` 用户输入文本）：
     1. 用户请求报错：`FAILED_PRECONDITION (code 400): User location is not supported for the API use.`
     2. 后台每 ~60s 静默轮询：`AICode FetchConfig failed ... LOCATION_NOT_ELIGIBLE ... detected_location:CN`
-       （即便用户尚未发消息，也能在 1 分钟内捕获“送中”出口并提前切走）。
-    若任一会话在报错时间点之后已成功收到 `streamGenerateContent` 的 `ResponseID`，说明出口已恢复，不重复切流。
+       （含 Antigravity v2.42+ 拆分出的 `aicode_fallback.go` / `aicode_scope.go`；即便用户尚未发消息，
+       也能在 1 分钟内捕获“送中”出口并提前切走）。
+    若单会话 `cli-*.log` 在报错之后已有更新的 `streamGenerateContent` `ResponseID`，说明出口已恢复；
+    而在共享 `language_server*.log` 中，多对话及非受限后台模型会持续写入 `ResponseID`，30s 窗口内不遮蔽真实地区报错。
     """
     ts_now = time.time() if now is None else now
     logs = _discover_agy_log_files(log_dir)
@@ -1316,7 +1319,9 @@ def detect_recent_agy_geo_block(
                         if loc_code
                         else "400 User location is not supported"
                     )
-                bypass_flash_lite_ok = is_shared_ls_log and src_file.lower() == "poll"
+                # 共享 language_server*.log 中并发会话与非受限模型（如 flash-lite/标题摘要）共用同一日志；
+                # 30s 内的 ResponseID 不得遮蔽刚发生的真实地区封锁报错（errorreport / poll / aicode_fallback 等）。
+                bypass_flash_lite_ok = is_shared_ls_log
                 candidates.append((event_ts, reason, bypass_flash_lite_ok))
             break
 
@@ -1599,6 +1604,41 @@ def _is_stream_safe_gemini_leaf(paths: AppPaths, node_name: str | None) -> bool:
     return False
 
 
+def _record_gemini_geo_blocked_in_state(
+    state: dict[str, Any],
+    paths: AppPaths,
+    node: str,
+    *,
+    now: float,
+    log_backed: bool = False,
+) -> None:
+    """将送中/地区受限节点记入 `gemini_geo_blocked`（及可选 `gemini_geo_log_blocked`）12h 隔离池。"""
+    if not node:
+        return
+    gb = state.get("gemini_geo_blocked")
+    if not isinstance(gb, dict):
+        gb = {}
+    gb = {
+        str(k): float(v)
+        for k, v in gb.items()
+        if k and isinstance(v, (int, float)) and (now - float(v)) < GEMINI_GEO_BLOCKED_TTL_SECONDS
+    }
+    gb[node] = now
+    state["gemini_geo_blocked"] = gb
+    if log_backed:
+        lgb = state.get("gemini_geo_log_blocked")
+        if not isinstance(lgb, dict):
+            lgb = {}
+        lgb = {
+            str(k): float(v)
+            for k, v in lgb.items()
+            if k and isinstance(v, (int, float)) and (now - float(v)) < GEMINI_GEO_BLOCKED_TTL_SECONDS
+        }
+        lgb[node] = now
+        state["gemini_geo_log_blocked"] = lgb
+    record_gemini_geo_blocked_node(paths, node, now=now)
+
+
 class AIWatchService:
     def __init__(
         self,
@@ -1797,6 +1837,38 @@ class AIWatchService:
         geo_log_triggered = False
         if group == AI_GEMINI_GROUP:
             if previous_active and current and previous_active != current:
+                prev_entry = groups.get(previous_active)
+                prev_is_dead = (
+                    prev_entry is not None
+                    and not prev_entry.candidates
+                    and (prev_entry.alive is False or delay_state(prev_entry.delay) == "timeout")
+                )
+                passive_fallback_off_prev = prev_is_dead or (
+                    group_obj is not None
+                    and bool(getattr(group_obj, "fixed", None))
+                    and str(group_obj.fixed) == previous_active
+                    and current != previous_active
+                )
+                if not dry_run and passive_fallback_off_prev:
+                    prev_geo_since_ts = float(gs.get("last_geo_fail_ts") or 0.0)
+                    prev_geo_failed, prev_geo_ts, _ = detect_recent_agy_geo_block(
+                        self.agy_log_dir, now=now, since_ts=prev_geo_since_ts
+                    )
+                    if prev_geo_failed and prev_geo_ts <= now:
+                        # 旧节点在 mihomo 被动 fallback 前已触发真实地区封锁：
+                        # 不把报错归咎到新叶子 current，但必须把旧节点 previous_active 记入 12h 地区隔离并沉底，
+                        # 防止旧节点健康检查恢复后被 mihomo fallback 立即回跳。
+                        _record_gemini_geo_blocked_in_state(
+                            state, self.paths, previous_active, now=now, log_backed=True
+                        )
+                        gs.setdefault("cooldown", {})[previous_active] = now
+                        _promote_gemini_order_head(
+                            self.paths,
+                            current,
+                            group=group,
+                            demote=previous_active,
+                            sink_tail=True,
+                        )
                 gs["last_geo_fail_ts"] = max(float(gs.get("last_geo_fail_ts") or 0.0), now + 3.0)
             geo_since_ts = float(gs.get("last_geo_fail_ts") or 0.0)
             geo_failed, geo_ts, geo_reason = detect_recent_agy_geo_block(
@@ -1967,6 +2039,16 @@ class AIWatchService:
 
             active_bans_now = load_active_bans(self.paths, now=now)
             on_banned = bool(current and active_bans_now and is_node_banned(current, active_bans_now))
+            log_gb_map_now = state.get("gemini_geo_log_blocked")
+            on_log_geo_blocked = (
+                group == AI_GEMINI_GROUP
+                and bool(current)
+                and isinstance(log_gb_map_now, dict)
+                and current in log_gb_map_now
+                and isinstance(log_gb_map_now.get(current), (int, float))
+                and (now - float(log_gb_map_now[current])) < GEMINI_GEO_BLOCKED_TTL_SECONDS
+                and str(getattr(group_obj, "fixed", None) or "") != current
+            )
             on_static_iepl = is_static_iepl_node(current, self.paths) or is_panel_info_node(str(current or ""))
             in_active_cooldown = (
                 isinstance(cooldown_map, dict)
@@ -1993,7 +2075,7 @@ class AIWatchService:
                 not dry_run
                 and group_obj is not None
                 and group in (AI_GEMINI_GROUP, AI_MANUAL_GROUP, AI_CLAUDE_GROUP)
-                and (on_banned or on_static_iepl or on_soft_unhealthy)
+                and (on_banned or on_log_geo_blocked or on_static_iepl or on_soft_unhealthy)
             ):
                 cand_1x = self._pick_next(groups, group_obj, current, cooldown_map, now)
                 cand_entry = groups.get(cand_1x) if cand_1x else None
@@ -2003,13 +2085,14 @@ class AIWatchService:
                     and (
                         on_static_iepl
                         or on_banned
+                        or on_log_geo_blocked
                         or (not is_iepl_node(cand_1x, self.paths) and cand_1x != other_active_leaf)
                     )
                     and cand_entry is not None
                     and cand_entry.alive is True
                     and delay_state(cand_entry.delay) != "timeout"
                 )
-                if not cand_ready and (on_static_iepl or on_banned):
+                if not cand_ready and (on_static_iepl or on_banned or on_log_geo_blocked):
                     try:
                         from ..backend.runtime import TEST_URL, refresh_ws_cdn_ips_if_changed
 
@@ -2046,8 +2129,8 @@ class AIWatchService:
                                     break
                             except Exception:
                                 continue
-                switch_block = "" if on_banned else _group_switch_block_reason(state, group, now)
-                if not allow_automatic_switch and not on_banned:
+                switch_block = "" if (on_banned or on_log_geo_blocked) else _group_switch_block_reason(state, group, now)
+                if not allow_automatic_switch and not on_banned and not on_log_geo_blocked:
                     switch_block = "shared_failure_circuit"
                 if cand_ready and switch_block:
                     result.detail = switch_block
@@ -2055,26 +2138,52 @@ class AIWatchService:
                 if cand_ready and cand_1x is not None:
                     try:
                         try:
-                            self.query.switch_group(
-                                group, cand_1x, drop_connections=(on_static_iepl or on_banned)
-                            )
+                            if on_log_geo_blocked:
+                                self.query.switch_group(
+                                    group, cand_1x, drop_connections=True, force_drop=True
+                                )
+                            else:
+                                self.query.switch_group(
+                                    group, cand_1x, drop_connections=(on_static_iepl or on_banned)
+                                )
                         except TypeError:
-                            self.query.switch_group(group, cand_1x)
+                            try:
+                                self.query.switch_group(
+                                    group, cand_1x, drop_connections=(on_static_iepl or on_banned or on_log_geo_blocked)
+                                )
+                            except TypeError:
+                                self.query.switch_group(group, cand_1x)
                         if isinstance(cooldown_map, dict):
                             cooldown_map.pop(cand_1x, None)
                         _promote_gemini_order_head(
                             self.paths,
                             cand_1x,
                             group=group,
-                            demote=current if current != other_active_leaf else None,
+                            demote=current if (on_log_geo_blocked or current != other_active_leaf) else None,
+                            sink_tail=on_log_geo_blocked,
                         )
+                        if on_log_geo_blocked:
+                            gs["last_geo_fail_ts"] = max(
+                                float(gs.get("last_geo_fail_ts") or 0.0),
+                                now + 15.0,
+                                time.time() + 15.0,
+                            )
+                            gs["last_log_fail_ts"] = max(
+                                float(gs.get("last_log_fail_ts") or 0.0),
+                                now + 75.0,
+                                time.time() + 75.0,
+                            )
                         gs["fail_node"] = None
                         gs["fail_count"] = 0
                         gs["last_active"] = cand_1x
                         _record_group_switch(gs, now)
                         result.switched = True
                         result.target = cand_1x
-                        result.detail = "migrated_off_banned" if on_banned else "migrated_off_iepl"
+                        result.detail = (
+                            "migrated_off_banned"
+                            if on_banned
+                            else ("migrated_off_geo_blocked" if on_log_geo_blocked else "migrated_off_iepl")
+                        )
                         return result
                     except (Exception, SystemExit):
                         pass
@@ -2174,32 +2283,9 @@ class AIWatchService:
                 if current:
                     cooldown[current] = now
                     if is_geo_blocked_switch:
-                        gb = state.get("gemini_geo_blocked")
-                        if not isinstance(gb, dict):
-                            gb = {}
-                        gb = {
-                            str(k): float(v)
-                            for k, v in gb.items()
-                            if k
-                            and isinstance(v, (int, float))
-                            and (now - float(v)) < GEMINI_GEO_BLOCKED_TTL_SECONDS
-                        }
-                        gb[current] = now
-                        state["gemini_geo_blocked"] = gb
-                        if geo_log_triggered:
-                            lgb = state.get("gemini_geo_log_blocked")
-                            if not isinstance(lgb, dict):
-                                lgb = {}
-                            lgb = {
-                                str(k): float(v)
-                                for k, v in lgb.items()
-                                if k
-                                and isinstance(v, (int, float))
-                                and (now - float(v)) < GEMINI_GEO_BLOCKED_TTL_SECONDS
-                            }
-                            lgb[current] = now
-                            state["gemini_geo_log_blocked"] = lgb
-                        record_gemini_geo_blocked_node(self.paths, current, now=now)
+                        _record_gemini_geo_blocked_in_state(
+                            state, self.paths, current, now=now, log_backed=geo_log_triggered
+                        )
                     elif is_claude_blocked_switch:
                         cb = state.get("claude_blocked")
                         if not isinstance(cb, dict):
