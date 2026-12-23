@@ -7,6 +7,8 @@ from pathlib import Path
 from threading import Thread
 from urllib.parse import unquote
 
+import yaml
+
 ROOT_DIR = Path(__file__).resolve().parents[1]
 SRC_DIR = ROOT_DIR / "src"
 
@@ -17,7 +19,7 @@ def test_switch_updates_remote_selection(tmp_path: Path):
             "type": "Selector",
             "now": "AI-AUTO",
             "alive": True,
-            "all": ["AI-AUTO", "AI-US", "AI-SG"],
+            "all": ["AI-AUTO", "AI-US", "AI-SG", "🇺🇸美国 01", "🇫🇷法国 04 IEPL CM"],
             "history": [],
         },
         "AI-AUTO": {
@@ -64,7 +66,11 @@ def test_switch_updates_remote_selection(tmp_path: Path):
                 return
             group_name = unquote(self.path[len("/proxies/"):])
             payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
-            state[group_name]["now"] = payload["name"]
+            requested = payload["name"]
+            if group_name == "AI-MANUAL" and requested == "🇺🇸美国 01":
+                state[group_name]["now"] = "🇫🇷法国 04 IEPL CM"
+            else:
+                state[group_name]["now"] = requested
             self._send({"ok": True})
 
         def _send(self, data):
@@ -190,6 +196,19 @@ def test_switch_updates_remote_selection(tmp_path: Path):
         assert "○ 未运行" not in raw_status_result.stdout
         assert "✓ 可访问" not in raw_status_result.stdout
         assert "API 可能来自其它 Mihomo 实例" not in raw_status_result.stdout
+
+        fallback_result = subprocess.run(
+            [sys.executable, "-m", "cproxy.cli", "switch", "AI-MANUAL", "🇺🇸美国 01"],
+            capture_output=True,
+            text=True,
+            cwd=ROOT_DIR,
+            env=no_color_env,
+        )
+        assert fallback_result.returncode == 0, fallback_result.stderr
+        assert "已记住 🇺🇸美国 01" in fallback_result.stdout
+        assert "已记住 🇫🇷法国 04" not in fallback_result.stdout
+        saved_config = yaml.safe_load((config_dir / "config.yaml").read_text(encoding="utf-8"))
+        assert saved_config["ai-manual-prefer"][0] == "🇺🇸美国 01"
     finally:
         server.shutdown()
         thread.join()

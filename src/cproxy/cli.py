@@ -554,7 +554,7 @@ def _cmd_switch(args: Namespace) -> int:
         try:
             from .services.ai_prefer import persist_manual_ai_prefer
 
-            synced_prefer = persist_manual_ai_prefer(paths, root_group, new_leaf)
+            synced_prefer = persist_manual_ai_prefer(paths, root_group, raw_target)
         except Exception:
             synced_prefer = None
     old_selection = normalize_name(old_leaf) if old_leaf else None
@@ -580,7 +580,7 @@ def _cmd_switch(args: Namespace) -> int:
             "",
         )
         suffix = f"（{reg_hint} 同区优先兜底）" if reg_hint else ""
-        print(f"偏好同步: 已记住 {new_selection}{suffix}")
+        print(f"偏好同步: 已记住 {normalize_name(synced_prefer[0])}{suffix}")
     return 0
 
 

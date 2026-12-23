@@ -1330,6 +1330,7 @@ OPENAI_DIRECT_HOSTS: dict[str, str] = {
     "*.chatgpt.com": OPENAI_CLOUDFLARE_ANYCAST_IP,
     "+.chatgpt.com": OPENAI_CLOUDFLARE_ANYCAST_IP,
     "api.openai.com": OPENAI_CLOUDFLARE_ANYCAST_IP,
+    "auth.openai.com": OPENAI_CLOUDFLARE_ANYCAST_IP,
 }
 
 

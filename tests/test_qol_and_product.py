@@ -1694,7 +1694,7 @@ def test_stateful_ai_lifecycle_invariants_simulation(tmp_path: Path, monkeypatch
         "🇬🇧英国 01 | IEPL 1.7X | CM",
     ]
 
-    # _inject_openai_cloudflare_hosts 将 chatgpt.com / api.openai.com 固定映射到真实 Cloudflare Anycast IP，
+    # _inject_openai_cloudflare_hosts 将 chatgpt.com / api.openai.com / auth.openai.com 固定到真实 Cloudflare Anycast IP，
     # 并为 VLESS 节点开启 ip-version: ipv4
     from cproxy.backend.runtime import OPENAI_CLOUDFLARE_ANYCAST_IP, _inject_openai_cloudflare_hosts
 
@@ -1706,6 +1706,7 @@ def test_stateful_ai_lifecycle_invariants_simulation(tmp_path: Path, monkeypatch
     assert sample_rt["hosts"]["chatgpt.com"] == OPENAI_CLOUDFLARE_ANYCAST_IP
     assert sample_rt["hosts"]["+.chatgpt.com"] == OPENAI_CLOUDFLARE_ANYCAST_IP
     assert sample_rt["hosts"]["api.openai.com"] == OPENAI_CLOUDFLARE_ANYCAST_IP
+    assert sample_rt["hosts"]["auth.openai.com"] == OPENAI_CLOUDFLARE_ANYCAST_IP
     assert sample_rt["dns"]["use-hosts"] is True
     assert sample_rt["proxies"][0]["ip-version"] == "ipv4"
 
