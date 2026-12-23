@@ -50,7 +50,6 @@ const AI_DOMAINS = new Set([
   "sora.com", "anthropic.com", "claude.ai", "claude.com", "claudeusercontent.com",
   "x.ai", "grok.com", "openai.azure.com", "githubcopilot.com",
   "meta.ai", "llama.com", "meta.com",
-  "challenges.cloudflare.com",
   "google.com", "googleapis.com", "googleusercontent.com", "gstatic.com",
   "google.dev", "appspot.com", "goog", "gemini.google.com", "aistudio.google.com",
   "ai.google.dev", "generativelanguage.googleapis.com", "cdn.auth0.com",
@@ -655,7 +654,6 @@ function main(config) {
     "DOMAIN-SUFFIX,meta.com,AI-MANUAL",
     "DOMAIN-SUFFIX,openai.azure.com,AI-MANUAL",
     "DOMAIN-SUFFIX,githubcopilot.com,AI-MANUAL",
-    "DOMAIN-SUFFIX,challenges.cloudflare.com,AI-MANUAL",
   ];
 
   const gameDirectRules = [
@@ -722,6 +720,8 @@ function main(config) {
     "DOMAIN-SUFFIX,claude.ai,AI-MANUAL",
     "DOMAIN-SUFFIX,claude.com,AI-MANUAL",
     "DOMAIN-SUFFIX,claudeusercontent.com,AI-MANUAL",
+    // Cloudflare 验证由所有网站共享，不能全局绑死 AI 出口；AI 桌面/CLI 进程已有专属规则
+    "DOMAIN-SUFFIX,challenges.cloudflare.com,AI-MANUAL",
   ]);
   const isLegacyKeepaliveRule = rule => {
     if (typeof rule !== "string") return false;

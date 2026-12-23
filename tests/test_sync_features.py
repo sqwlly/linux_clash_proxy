@@ -297,7 +297,8 @@ def test_render_ssrdog_rules_removed(tmp_path: Path):
     manual_rules = [r for r in data["rules"] if "AI-MANUAL" in str(r)]
     gemini_rules = [r for r in data["rules"] if "AI-GEMINI" in str(r)]
     claude_rules = [r for r in data["rules"] if "AI-CLAUDE" in str(r)]
-    assert len(manual_rules) == 35
+    assert len(manual_rules) == 34
+    assert "DOMAIN-SUFFIX,challenges.cloudflare.com,AI-MANUAL" not in manual_rules
     assert len(gemini_rules) == 9
     assert len(claude_rules) == 4
     # Google / Gemini 规则前移到首条，且 AI-CLAUDE / 直连规则均排在 PROCESS-NAME,agy 之前

@@ -769,3 +769,199 @@ def test_drop_stale_ai_connections_force_drops_poisoned_h2_keepalive_socket(tmp_
     assert closed_ids == ["conn-poisoned-tw"]
 
 
+def test_detect_recent_agy_geo_block_covers_v242_aicode_files_and_shared_ls_response_id(tmp_path):
+    """验证 Antigravity v2.42+ 共享 language_server.log 地区封锁检出：
+    1. 匹配 `aicode_fallback.go` (`Detected location: CN.`) 与 `aicode_scope.go` (`LOCATION_NOT_ELIGIBLE`)；
+    2. 共享 `language_server.log` 中在 30s 内出现其他并发请求/非受限模型的 `streamGenerateContent ResponseID`
+       时，不得遮蔽刚发生的 `errorreport.go` 400 或 `aicode_fallback.go` 403 地区封锁；
+    3. 若距报错已超过 30s 且持续存在更新的 `ResponseID`，则视为已恢复不重复触发。
+    """
+    from cproxy.services.ai_watch import detect_recent_agy_geo_block
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True)
+    now = 1_797_824_000.0
+    t_50s = time.strftime("%m%d %H:%M:%S", time.localtime(now - 50.0))
+    t_10s = time.strftime("%m%d %H:%M:%S", time.localtime(now - 10.0))
+    t_8s = time.strftime("%m%d %H:%M:%S", time.localtime(now - 8.0))
+    t_2s = time.strftime("%m%d %H:%M:%S", time.localtime(now - 2.0))
+
+    ls_log = log_dir / "language_server.log"
+
+    # 1. aicode_fallback.go + 2s 后并发 ResponseID -> 仍命中并提取 CN
+    ls_log.write_text(
+        f"ERROR: logging before google.Init: W{t_10s}.242000 54018 aicode_scope.go:433] "
+        f"AICode rejected request with LOCATION_NOT_ELIGIBLE; hiding AICode-backed flags on CCPA fallback\n"
+        f"ERROR: logging before google.Init: W{t_10s}.243000 54018 aicode_fallback.go:117] "
+        f"AICode request for fetch_config failed (failed to make AI Code FetchConfig request: "
+        f"PERMISSION_DENIED (code 403): Your location is not eligible for this service at this time. "
+        f"Detected location: CN.); falling back to CCPA\n"
+        f"ERROR: logging before google.Init: I{t_8s}.427000 65147 http_helpers.go:844] "
+        f"URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse "
+        f"Trace: 0x1 ResponseID: resp_other_model\n",
+        encoding="utf-8",
+    )
+    hit_fallback, _, reason_fallback = detect_recent_agy_geo_block(log_dir, now=now)
+    assert hit_fallback is True
+    assert "LOCATION_NOT_ELIGIBLE" in reason_fallback and "CN" in reason_fallback
+
+    # 2. 仅 aicode_scope.go 告警 -> 仍命中
+    ls_log.write_text(
+        f"ERROR: logging before google.Init: W{t_10s}.242000 54018 aicode_scope.go:433] "
+        f"AICode rejected request with LOCATION_NOT_ELIGIBLE; hiding AICode-backed flags\n",
+        encoding="utf-8",
+    )
+    hit_scope, _, reason_scope = detect_recent_agy_geo_block(log_dir, now=now)
+    assert hit_scope is True
+    assert "LOCATION_NOT_ELIGIBLE" in reason_scope
+
+    # 3. 共享 language_server.log 中 errorreport.go 400 后 2s 出现 ResponseID -> 不被遮蔽
+    ls_log.write_text(
+        f"ERROR: logging before google.Init: E{t_10s}.750000 63089 errorreport.go:271] "
+        f"agent executor error: generating and executing: transport error (InvalidArgument, HTTP 400): "
+        f"User location is not supported for the API use.: FAILED_PRECONDITION (code 400): "
+        f"User location is not supported for the API use.\n"
+        f"ERROR: logging before google.Init: I{t_8s}.201000 63087 http_helpers.go:844] "
+        f"URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse "
+        f"Trace: 0x2 ResponseID: resp_flash_lite\n",
+        encoding="utf-8",
+    )
+    hit_err, _, reason_err = detect_recent_agy_geo_block(log_dir, now=now)
+    assert hit_err is True
+    assert "400 User location is not supported" in reason_err
+
+    # 4. 超过 30s 的旧报错且后续有新 ResponseID -> 不误报
+    ls_log.write_text(
+        f"ERROR: logging before google.Init: E{t_50s}.100000 63089 errorreport.go:271] "
+        f"agent executor error: transport error (InvalidArgument, HTTP 400): "
+        f"User location is not supported for the API use.\n"
+        f"ERROR: logging before google.Init: I{t_2s}.201000 63087 http_helpers.go:844] "
+        f"URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse "
+        f"Trace: 0x3 ResponseID: resp_recovered\n",
+        encoding="utf-8",
+    )
+    hit_stale, _, _ = detect_recent_agy_geo_block(log_dir, now=now)
+    assert hit_stale is False
+
+
+def test_watch_passive_fallback_taints_previous_geo_blocked_node_and_evicts_return(tmp_path, monkeypatch):
+    """复现 2026-12-21 `🇰🇷 -> 🇬🇧 -> 🇰🇷` 被动回跳事故：
+    1. `🇰🇷` 刚报出 400 地区封锁后，mihomo fallback 因超时把 AI-GEMINI 被动切到 `🇬🇧`（`🇰🇷` 此时 alive=False）；
+       watch 轮询发现 `previous_active != current` 时，不得把旧报错归咎于 `🇬🇧`，但必须将 `🇰🇷` 记入
+       `gemini_geo_blocked` / `gemini_geo_log_blocked` 并在 `ai-gemini-order.json` 沉底；
+    2. 之后若 mihomo 在 `🇬🇧` 失效时又被动回跳到已标脏的 `🇰🇷`（`fixed != 🇰🇷`），即使未鉴权探测返回 ok，
+       watch 也应立即将其迁离到干净的 `🇹🇼`（`migrated_off_geo_blocked` + `force_drop=True`）；
+    3. 若用户显式手动点击了该节点（`fixed == 🇰🇷`），watch 尊重手动覆盖，不主动反向抢切。
+    """
+    from cproxy.config import ai_gemini_order_file
+    from cproxy.services.probe import is_gemini_geo_blocked
+
+    paths = _paths(tmp_path)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True)
+    order_path = ai_gemini_order_file(paths)
+    order_path.parent.mkdir(parents=True, exist_ok=True)
+    order_path.write_text(
+        json.dumps(["🇰🇷 South Korea 01", "🇬🇧 Great Britain 01", "🇨🇳 Taiwan 04"], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # 先写入上一轮稳定状态：AI-GEMINI 在 🇰🇷 South Korea 01
+    state_path = paths.state_dir / "ai-watch.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    state_path.write_text(
+        json.dumps(
+            {
+                "AI-GEMINI": {
+                    "last_active": "🇰🇷 South Korea 01",
+                    "last_verdict": "ok",
+                    "last_geo_fail_ts": now - 60.0,
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 🇰🇷 刚刚报 400，随后 mihomo 因 🇰🇷 失效被动切到 🇬🇧
+    ts_err = time.strftime("%m%d %H:%M:%S", time.localtime(now - 4.0))
+    (log_dir / "language_server.log").write_text(
+        f"ERROR: logging before google.Init: E{ts_err}.240000 2231 errorreport.go:271] "
+        f"agent executor error: generating and executing: transport error (InvalidArgument, HTTP 400): "
+        f"User location is not supported for the API use.\n",
+        encoding="utf-8",
+    )
+
+    groups = {
+        "AI-MANUAL": _group("AI-MANUAL", ["US-01", "AI-AUTO"], "US-01"),
+        "AI-GEMINI": ProxyGroup(
+            name="AI-GEMINI",
+            type="fallback",
+            current="🇬🇧 Great Britain 01",
+            candidates=["🇰🇷 South Korea 01", "🇬🇧 Great Britain 01", "🇨🇳 Taiwan 04"],
+        ),
+        "AI-AUTO": _group("AI-AUTO", ["US-01"], "US-01"),
+        "US-01": ProxyGroup("US-01", "anytls", "-", [], delay=120, alive=True),
+        "🇰🇷 South Korea 01": ProxyGroup("🇰🇷 South Korea 01", "anytls", "-", [], delay=0, alive=False),
+        "🇬🇧 Great Britain 01": ProxyGroup("🇬🇧 Great Britain 01", "anytls", "-", [], delay=280, alive=True),
+        "🇨🇳 Taiwan 04": ProxyGroup("🇨🇳 Taiwan 04", "anytls", "-", [], delay=180, alive=True),
+    }
+
+    switch_calls: list[tuple[str, str, bool, bool]] = []
+
+    class _TrackingQuery(_FakeQuery):
+        def switch_group(self, group: str, target: str, *, drop_connections: bool = True, force_drop: bool = False):
+            switch_calls.append((group, target, drop_connections, force_drop))
+            groups[group] = ProxyGroup(group, "fallback", target, groups[group].candidates, fixed=target)
+
+    monkeypatch.setattr(ai_watch_mod, "_DEFAULT_AI_TARGET_VERDICT", lambda _p, _u: PROBE_OK)
+    monkeypatch.setattr(ai_watch_mod, "ai_target_verdict", ai_watch_mod._DEFAULT_AI_TARGET_VERDICT)
+    monkeypatch.setattr(ai_watch_mod, "reap_idle_gemini_connections", lambda *a, **kw: [])
+    monkeypatch.setattr(ai_watch_mod, "reap_stale_agy_processes", lambda *a, **kw: [])
+
+    svc = AIWatchService(paths, agy_log_dir=log_dir)
+    svc.query = _TrackingQuery(groups)
+    rep1 = svc.watch()
+    gem1 = next(r for r in rep1.results if r.group == "AI-GEMINI")
+    assert gem1.verdict == PROBE_OK
+    assert gem1.current == "🇬🇧 Great Britain 01"
+    # 旧节点 🇰🇷 已被记入地区隔离并沉底，不再被吞掉
+    assert is_gemini_geo_blocked("🇰🇷 South Korea 01", paths) is True
+    order_after = json.loads(order_path.read_text(encoding="utf-8"))
+    assert order_after[-1] == "🇰🇷 South Korea 01"
+
+    # 2. 模拟 mihomo 在 🇬🇧 失效后被动回跳到 🇰🇷（fixed != 🇰🇷）-> 立即强制迁离到 🇨🇳 Taiwan 04
+    groups["🇰🇷 South Korea 01"] = ProxyGroup("🇰🇷 South Korea 01", "anytls", "-", [], delay=220, alive=True)
+    groups["🇬🇧 Great Britain 01"] = ProxyGroup("🇬🇧 Great Britain 01", "anytls", "-", [], delay=0, alive=False)
+    groups["AI-GEMINI"] = ProxyGroup(
+        name="AI-GEMINI",
+        type="fallback",
+        current="🇰🇷 South Korea 01",
+        candidates=["🇰🇷 South Korea 01", "🇬🇧 Great Britain 01", "🇨🇳 Taiwan 04"],
+        fixed=None,
+    )
+    rep2 = svc.watch()
+    gem2 = next(r for r in rep2.results if r.group == "AI-GEMINI")
+    assert gem2.switched is True
+    assert gem2.target == "🇨🇳 Taiwan 04"
+    assert gem2.detail == "migrated_off_geo_blocked"
+    assert ("AI-GEMINI", "🇨🇳 Taiwan 04", True, True) in switch_calls
+
+    # 3. 若用户显式手动固定到 🇰🇷（fixed == 🇰🇷），不立即抢切，但保留 12h 隔离态
+    switch_calls.clear()
+    groups["AI-GEMINI"] = ProxyGroup(
+        name="AI-GEMINI",
+        type="fallback",
+        current="🇰🇷 South Korea 01",
+        candidates=["🇰🇷 South Korea 01", "🇬🇧 Great Britain 01", "🇨🇳 Taiwan 04"],
+        fixed="🇰🇷 South Korea 01",
+    )
+    rep3 = svc.watch()
+    gem3 = next(r for r in rep3.results if r.group == "AI-GEMINI")
+    assert gem3.switched is False
+    assert switch_calls == []
+    assert is_gemini_geo_blocked("🇰🇷 South Korea 01", paths) is True
+
+
+
