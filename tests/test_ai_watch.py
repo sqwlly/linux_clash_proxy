@@ -964,4 +964,61 @@ def test_watch_passive_fallback_taints_previous_geo_blocked_node_and_evicts_retu
     assert is_gemini_geo_blocked("🇰🇷 South Korea 01", paths) is True
 
 
+def test_watch_urls_include_gemini_web_and_override(tmp_path):
+    paths = _paths(tmp_path)
+    default_urls = ai_watch_mod._watch_urls(paths, "AI-GEMINI")
+    assert default_urls == (
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        "https://daily-cloudcode-pa.googleapis.com",
+        "https://www.google.com/?hl=en",
+        "https://gemini.google.com/",
+    )
+
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    (paths.config_dir / "config.yaml").write_text(
+        "ai-gemini-web-url: https://custom.gemini.example/\n",
+        encoding="utf-8",
+    )
+    assert ai_watch_mod._watch_urls(paths, "AI-GEMINI")[-1] == "https://custom.gemini.example/"
+
+    # 与已有地址重复时去重
+    (paths.config_dir / "config.yaml").write_text(
+        "ai-gemini-web-url: https://www.google.com/?hl=en\n",
+        encoding="utf-8",
+    )
+    deduped = ai_watch_mod._watch_urls(paths, "AI-GEMINI")
+    assert deduped.count("https://www.google.com/?hl=en") == 1
+    assert len(deduped) == 3
+
+
+def test_watch_switches_gemini_when_only_web_endpoint_fails(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    groups = _groups()
+    svc = AIWatchService(paths)
+    fake_q = _FakeQuery(groups)
+    svc.query = fake_q
+    seen_urls: list[str] = []
+
+    def _verdict(_p, url):
+        seen_urls.append(url)
+        return PROBE_DEAD if url == "https://gemini.google.com/" else PROBE_OK
+
+    monkeypatch.setattr(ai_watch_mod, "ai_target_verdict", _verdict)
+
+    rep1 = svc.watch()
+    gem1 = next(r for r in rep1.results if r.group == "AI-GEMINI")
+    manual1 = next(r for r in rep1.results if r.group == "AI-MANUAL")
+    assert gem1.verdict == PROBE_DEAD and not gem1.switched
+    assert manual1.verdict == PROBE_OK and not manual1.switched
+    assert "https://gemini.google.com/" in seen_urls
+
+    rep2 = svc.watch()
+    gem2 = next(r for r in rep2.results if r.group == "AI-GEMINI")
+    manual2 = next(r for r in rep2.results if r.group == "AI-MANUAL")
+    assert gem2.switched is True and gem2.target == "GB-01"
+    assert manual2.switched is False
+    assert fake_q.switches == [("AI-GEMINI", "GB-01")]
+
+
+
 

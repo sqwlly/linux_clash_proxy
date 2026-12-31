@@ -47,6 +47,8 @@ DEFAULT_AI_PROBE_TARGETS = [
 # 无鉴权识别 Google 核心 GeoIP“送中 (CN)”与 HK 门禁的探测地址（命中 AI-GEMINI 的 google.com 规则）：
 # Google GWS 在将出口 IP 判为 CN（送中）或 HK 时，会在 GET 响应头下发 `domain=.google.com.hk` Cookie。
 DEFAULT_GOOGLE_GEO_URL = "https://www.google.com/?hl=en"
+# Gemini 网页端探测地址：部分机场节点可通 API/gstatic/google.com，但对 gemini.google.com 断开 TLS 握手。
+DEFAULT_GEMINI_WEB_URL = "https://gemini.google.com/"
 # 探测预算分两档，因为两者的代价完全不对称：
 # - 面板（`ai-status` / TUI 的即时探测）只是给人看的快照，宁可快：最坏耗时从
 #   `8×(2+1)+退避 ≈ 26s` 降到 `3×(1+1)+退避 ≈ 6.2s`。实测健康目标约 0.75s，慢是

@@ -77,6 +77,7 @@ SUBSCRIPTION_STRIP_KEYS = {
     "ai-chatgpt-url",
     "ai-openai-api-url",
     "ai-gemini-api-url",
+    "ai-gemini-web-url",
     "ai-claude-api-url",
     "ai-cloudcode-url",
     "ai-google-geo-url",

@@ -50,6 +50,7 @@ from .ai_watch_proc import (
 )
 from .diagnostics import (
     DEFAULT_AI_PROBE_TARGETS,
+    DEFAULT_GEMINI_WEB_URL,
     DEFAULT_GOOGLE_GEO_URL,
     PROBE_DEAD,
     PROBE_GEO_BLOCKED,
@@ -690,7 +691,7 @@ DEFAULT_CLOUDCODE_URL = "https://daily-cloudcode-pa.googleapis.com"
 
 
 def _watch_urls(paths: AppPaths, group: str) -> tuple[str, ...]:
-    """AI-MANUAL 测 ChatGPT Web + OpenAI API，AI-GEMINI 测 Gemini API + Cloud Code + Google Geo，
+    """AI-MANUAL 测 ChatGPT Web + OpenAI API，AI-GEMINI 测 Gemini API + Cloud Code + Google Geo + Gemini Web，
     AI-CLAUDE 测 Anthropic Messages API（区分正常 405/401 与 403/WAF/地区拦截）。
     """
     config = read_config(paths)
@@ -698,8 +699,9 @@ def _watch_urls(paths: AppPaths, group: str) -> tuple[str, ...]:
         primary = str(config.get("ai-gemini-api-url") or DEFAULT_AI_PROBE_TARGETS[2][1])
         secondary = str(config.get("ai-cloudcode-url") or DEFAULT_CLOUDCODE_URL)
         geo_url = str(config.get("ai-google-geo-url") or DEFAULT_GOOGLE_GEO_URL)
+        web_url = str(config.get("ai-gemini-web-url") or DEFAULT_GEMINI_WEB_URL)
         urls: list[str] = []
-        for candidate in (primary, secondary, geo_url):
+        for candidate in (primary, secondary, geo_url, web_url):
             if candidate and candidate not in urls:
                 urls.append(candidate)
         return tuple(urls)
