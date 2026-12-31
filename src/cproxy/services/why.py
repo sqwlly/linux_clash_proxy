@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import re
 from dataclasses import dataclass, field
@@ -347,6 +348,51 @@ def _logical_condition_matches(
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _load_bundled_chinamax_domains() -> tuple[frozenset[str], frozenset[str]]:
+    """按行解析内置 ChinaMax.yml，返回 `(exact_domains, suffix_domains)` 供 `GEOSITE,cn` 匹配。"""
+    chinamax_path = Path(__file__).resolve().parents[1] / "data" / "ruleset" / "ChinaMax.yml"
+    exact: set[str] = set()
+    suffixes: set[str] = set()
+    try:
+        with chinamax_path.open("r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line.startswith("-"):
+                    continue
+                entry = line[1:].strip().strip("'\"")
+                if not entry:
+                    continue
+                parts = entry.split(",")
+                if len(parts) < 2:
+                    continue
+                rtype = parts[0].strip().upper()
+                val = parts[1].strip().lower().lstrip(".")
+                if not val:
+                    continue
+                if rtype == "DOMAIN":
+                    exact.add(val)
+                elif rtype == "DOMAIN-SUFFIX":
+                    suffixes.add(val)
+    except OSError:
+        return frozenset(), frozenset()
+    return frozenset(exact), frozenset(suffixes)
+
+
+def _matches_chinamax_domain(host: str) -> bool:
+    exact, suffixes = _load_bundled_chinamax_domains()
+    if host in exact:
+        return True
+    candidate = host
+    while True:
+        if candidate in suffixes:
+            return True
+        dot = candidate.find(".")
+        if dot < 0:
+            return False
+        candidate = candidate[dot + 1 :]
+
+
 def _rule_matches_target(
     rule: str,
     host: str,
@@ -440,6 +486,8 @@ def _rule_matches_target(
             ruleset_base_dirs=ruleset_base_dirs,
             rule_providers=rule_providers,
         )
+    if rtype == "GEOSITE" and pattern_lower == "cn":
+        return ip_obj is None and (host.endswith(".cn") or _matches_chinamax_domain(host))
     if rtype == "GEOIP" and pattern.upper() == "CN":
         if host.endswith(".cn"):
             return True

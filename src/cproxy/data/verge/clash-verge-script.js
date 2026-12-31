@@ -21,6 +21,9 @@ const PREFER_REGION_CODES = new Set(["HK", "JP", "KR", "SG", "TW", "US", "AU", "
 
 const PANEL_INFO_RE = /剩余流量|套餐到期|距离下次重置|官网|官網|群组|导航|下次重置|到期时间|流量重置|重置剩余|过期时间|有效期|Expire|Traffic|网址|網址|公告|客服|频道|\b\d+(?:\.\d+)?\s*[KMGTPE]i?B\s*(?:[|/]|of)\s*\d+(?:\.\d+)?\s*[KMGTPE]i?B\b/i;
 
+const FOREIGN_DNS_RE =
+  /(?:^|\/\/|@)(?:1\.1\.1\.1|1\.0\.0\.1|8\.8\.8\.8|8\.8\.4\.4|9\.9\.9\.9|149\.112\.112\.112|208\.67\.222\.222|208\.67\.220\.220)(?:[:/#?]|$)|cloudflare-dns\.com|dns\.google|dns\.quad9\.net|opendns\.com/i;
+
 const REGION_PATTERNS = [
   ["HK", /🇭🇰|香港|Hong\s*Kong|(?<![A-Za-z0-9])HKG?(?![A-Za-z0-9])|(?<![A-Za-z0-9])HK\d/i],
   ["JP", /🇯🇵|日本|东京|東京|大阪|Japan|Tokyo|Osaka|(?<![A-Za-z0-9])JPN?(?![A-Za-z0-9])|(?<![A-Za-z0-9])JP\d/i],
@@ -346,6 +349,18 @@ function main(config) {
       }
     }
     config.dns["fake-ip-filter"] = curFilter;
+    if (
+      String(config.dns["enhanced-mode"] || "").trim().toLowerCase() === "fake-ip" &&
+      Array.isArray(config.dns.nameserver) &&
+      config.dns.nameserver.length > 0 &&
+      config.dns.nameserver.every(ns => !FOREIGN_DNS_RE.test(String(ns || "").trim()))
+    ) {
+      delete config.dns.fallback;
+      delete config.dns["fallback-filter"];
+      if (config.dns["respect-rules"] === true) {
+        config.dns["respect-rules"] = false;
+      }
+    }
   }
   if (!(config.dns && config.dns.ipv6 === true)) {
     config.ipv6 = false;
@@ -708,7 +723,10 @@ function main(config) {
     "DOMAIN-SUFFIX,nn.com,DIRECT",
   ];
 
+  const mainlandGeosite = "GEOSITE,cn,DIRECT";
   const mainlandDirect = "GEOIP,CN,DIRECT,no-resolve";
+  const isMainlandGeositeRule = rule =>
+    typeof rule === "string" && /^GEOSITE,\s*cn,\s*DIRECT(?:\s*,.*)?$/i.test(rule.trim());
   const staleRules = new Set([
     "DOMAIN-SUFFIX,cursor.sh,DIRECT",
     "DOMAIN,safebrowsing.googleapis.com,DIRECT",
@@ -740,6 +758,7 @@ function main(config) {
   const frontSet = new Set(frontRules);
   const rawRules = Array.isArray(config.rules) ? config.rules : [];
   const hadBareGeoipCn = rawRules.some(r => typeof r === "string" && r.trim() === "GEOIP,CN,DIRECT");
+  const hadMainlandGeosite = rawRules.some(isMainlandGeositeRule);
   const cleanRules = rawRules
     .map(normalizeIpCidrRule)
     .filter(
@@ -747,6 +766,7 @@ function main(config) {
         !frontSet.has(r) &&
         !staleRules.has(r) &&
         r !== mainlandDirect &&
+        !isMainlandGeositeRule(r) &&
         !isLegacyKeepaliveRule(r) &&
         !isAiConflictRule(r)
     );
@@ -755,14 +775,17 @@ function main(config) {
   const matchIdx = cleanRules.findIndex(
     r => typeof r === "string" && /^(?:MATCH|FINAL),/i.test(r.trim())
   );
-  const tailGeoip = hadBareGeoipCn || hadNoResolveGeoipCn || matchIdx >= 0 ? [mainlandDirect] : [];
+  const tailMainland =
+    hadBareGeoipCn || hadNoResolveGeoipCn || hadMainlandGeosite || matchIdx >= 0
+      ? [mainlandGeosite, mainlandDirect]
+      : [];
   if (matchIdx === -1) {
-    config.rules = [...frontRules, ...cleanRules, ...tailGeoip];
+    config.rules = [...frontRules, ...cleanRules, ...tailMainland];
   } else {
     config.rules = [
       ...frontRules,
       ...cleanRules.slice(0, matchIdx),
-      ...tailGeoip,
+      ...tailMainland,
       ...cleanRules.slice(matchIdx),
     ];
   }

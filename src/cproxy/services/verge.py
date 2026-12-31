@@ -815,7 +815,7 @@ def install_verge_oneclick(
             from .ai_watch import has_any_inflight_ai_connection
 
             if not has_any_inflight_ai_connection(paths, APIBackend(paths)):
-                try_hot_reload_verge_runtime(paths, target_dir)
+                try_hot_reload_verge_runtime(paths, target_dir, force=True)
         except Exception:
             pass
 
@@ -1210,10 +1210,19 @@ class VergeDaemonService:
                                     need_ban_evict = True
                                 if not need_ban_evict:
                                     last_synced_bans_sig = bans_sig
-                            if (need_keepalive_mount or need_ban_evict) and not has_any_inflight_ai_connection(
+                            need_rule_heal = False
+                            if "AI-MANUAL" in gmap and callable(getattr(api, "get_rules", None)):
+                                try:
+                                    rules_payload = api.get_rules()
+                                    need_rule_heal = _rules_have_python_direct_preempting_ai(
+                                        rules_payload.get("rules") if isinstance(rules_payload, dict) else None
+                                    )
+                                except Exception:
+                                    need_rule_heal = False
+                            if (need_keepalive_mount or need_ban_evict or need_rule_heal) and not has_any_inflight_ai_connection(
                                 self.paths, api
                             ):
-                                if try_hot_reload_verge_runtime(self.paths, force=need_ban_evict):
+                                if try_hot_reload_verge_runtime(self.paths, force=(need_ban_evict or need_rule_heal)):
                                     last_synced_bans_sig = bans_sig
                         except Exception:
                             pass
@@ -1310,6 +1319,37 @@ class VergeDaemonService:
             _ = lock_cm
             lock_ctx.__exit__(None, None, None)
         return 0
+
+
+_AI_RULE_TARGETS = (
+    "AI-MANUAL",
+    "AI-MANUAL-KEEPALIVE",
+    "AI-GEMINI",
+    "AI-GEMINI-KEEPALIVE",
+    "AI-CLAUDE",
+    "AI-CLAUDE-KEEPALIVE",
+)
+
+
+def _rules_have_python_direct_preempting_ai(raw_rules: Any) -> bool:
+    """检查内核规则列表中是否存在排在首条 AI 规则之前的 `PROCESS-NAME,python(.exe),DIRECT`。"""
+    if not isinstance(raw_rules, list):
+        return False
+    for r in raw_rules:
+        if not isinstance(r, dict):
+            continue
+        proxy_target = str(r.get("proxy") or "")
+        if proxy_target in _AI_RULE_TARGETS:
+            return False
+        rtype = str(r.get("type") or "").lower().replace("-", "")
+        payload = str(r.get("payload") or "").strip().lower()
+        if (
+            proxy_target.upper() == "DIRECT"
+            and rtype == "processname"
+            and payload in ("python.exe", "python", "python3")
+        ):
+            return True
+    return False
 
 
 def check_verge_effectiveness(
@@ -1421,29 +1461,17 @@ def check_verge_effectiveness(
         try:
             rules_payload = api.get_rules()
             raw_rules = rules_payload.get("rules") if isinstance(rules_payload, dict) else []
-            seen_ai_rule = False
             for r in raw_rules if isinstance(raw_rules, list) else []:
                 if not isinstance(r, dict):
                     continue
                 proxy_target = str(r.get("proxy") or "")
-                rtype = str(r.get("type") or "").lower().replace("-", "")
-                payload = str(r.get("payload") or "").strip().lower()
                 if proxy_target in ("AI-MANUAL", "AI-MANUAL-KEEPALIVE"):
                     ai_manual_rules_count += 1
-                    seen_ai_rule = True
                 elif proxy_target in ("AI-GEMINI", "AI-GEMINI-KEEPALIVE"):
                     ai_gemini_rules_count += 1
-                    seen_ai_rule = True
                 elif proxy_target in ("AI-CLAUDE", "AI-CLAUDE-KEEPALIVE"):
                     ai_claude_rules_count += 1
-                    seen_ai_rule = True
-                elif (
-                    not seen_ai_rule
-                    and proxy_target.upper() == "DIRECT"
-                    and rtype == "processname"
-                    and payload in ("python.exe", "python", "python3")
-                ):
-                    python_direct_preempts_ai = True
+            python_direct_preempts_ai = _rules_have_python_direct_preempting_ai(raw_rules)
             rules_ok = ai_manual_rules_count > 0 and ai_gemini_rules_count > 0
         except Exception:
             rules_ok = False

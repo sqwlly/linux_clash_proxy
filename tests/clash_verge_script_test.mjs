@@ -98,7 +98,9 @@ assert.ok(!groupMap["AI-MANUAL"].proxies.includes("剩余流量: 99GB"));
 const rules = out.rules;
 assert.equal(rules[0], "DOMAIN-SUFFIX,google.com,AI-GEMINI");
 assert.ok(!rules.includes("GEOIP,CN,DIRECT"));
+assert.ok(rules.includes("GEOSITE,cn,DIRECT"));
 assert.ok(rules.includes("GEOIP,CN,DIRECT,no-resolve"));
+assert.ok(rules.indexOf("GEOSITE,cn,DIRECT") < rules.indexOf("GEOIP,CN,DIRECT,no-resolve"));
 assert.ok(rules.indexOf("GEOIP,CN,DIRECT,no-resolve") < rules.indexOf("MATCH,Proxy"));
 assert.ok(!rules.includes("DOMAIN-SUFFIX,anthropic.com,Proxy,no-resolve"));
 assert.ok(rules.includes("DOMAIN-SUFFIX,anthropic.com,AI-CLAUDE"));
@@ -114,5 +116,39 @@ assert.ok(idxClaude >= 0 && idxPytorch >= 0 && idxLan >= 0 && idxAgy >= 0);
 assert.ok(idxClaude < idxAgy, "AI-CLAUDE rules must precede PROCESS-NAME,agy,AI-MANUAL");
 assert.ok(idxPytorch < idxAgy, "bulk download DIRECT rules must precede PROCESS-NAME,agy,AI-MANUAL");
 assert.ok(idxLan < idxAgy, "LAN/loopback DIRECT rules must precede PROCESS-NAME,agy,AI-MANUAL");
+
+// 7. Fake-IP domestic DNS strips fallback/fallback-filter & disables respect-rules;
+//    foreign DNS preserves them; pre-existing GEOSITE,CN,DIRECT deduplicates to GEOSITE,cn,DIRECT.
+const baseProxies = [{ name: "🇺🇸 United States 01 | 1X", type: "vless", server: "us.example.com", port: 443, network: "ws" }];
+const domesticDnsCfg = main({
+  proxies: structuredClone(baseProxies),
+  dns: {
+    "enhanced-mode": "fake-ip",
+    nameserver: ["https://223.5.5.5/dns-query", "https://120.53.53.53/dns-query"],
+    fallback: ["1.1.1.1", "8.8.8.8"],
+    "fallback-filter": { geoip: true, "geoip-code": "CN", geosite: ["gfw"] },
+    "respect-rules": true,
+  },
+  rules: ["GEOSITE,CN,DIRECT", "GEOIP,CN,DIRECT", "MATCH,Proxy"],
+});
+assert.equal(domesticDnsCfg.dns.fallback, undefined);
+assert.equal(domesticDnsCfg.dns["fallback-filter"], undefined);
+assert.equal(domesticDnsCfg.dns["respect-rules"], false);
+assert.equal(domesticDnsCfg.rules.filter((r) => /^GEOSITE,\s*cn,\s*DIRECT/i.test(r)).length, 1);
+assert.ok(domesticDnsCfg.rules.includes("GEOSITE,cn,DIRECT"));
+assert.ok(!domesticDnsCfg.rules.includes("GEOSITE,CN,DIRECT"));
+
+const foreignDnsCfg = main({
+  proxies: structuredClone(baseProxies),
+  dns: {
+    "enhanced-mode": "fake-ip",
+    nameserver: ["8.8.8.8", "https://doh.pub/dns-query"],
+    fallback: ["1.1.1.1"],
+    "respect-rules": true,
+  },
+  rules: ["MATCH,Proxy"],
+});
+assert.deepEqual(foreignDnsCfg.dns.fallback, ["1.1.1.1"]);
+assert.equal(foreignDnsCfg.dns["respect-rules"], true);
 
 console.log("clash_verge_script_test.mjs: PASS");

@@ -159,6 +159,52 @@ def test_why_uses_verge_runtime_logical_rules_and_provider_paths(tmp_path, monke
     assert statsig.exit_node == "JP"
 
 
+def test_why_matches_geosite_cn_using_bundled_chinamax(tmp_path, monkeypatch):
+    from cproxy.services.why import explain_route
+
+    paths = _paths(tmp_path)
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    config_file(paths).write_text("verge-mode: true\n", encoding="utf-8")
+    verge_dir = tmp_path / "verge"
+    verge_dir.mkdir(parents=True)
+    (verge_dir / "clash-verge.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rules": [
+                    "GEOSITE,cn,DIRECT",
+                    "GEOIP,CN,DIRECT,no-resolve",
+                    "MATCH,Proxy",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "cproxy.services.verge.discover_clash_verge_config",
+        lambda: SimpleNamespace(source_dir=verge_dir),
+    )
+    monkeypatch.setattr(
+        "cproxy.services.why.APIBackend.get_groups",
+        lambda self, **kw: {
+            "Proxy": ProxyGroup("Proxy", "Selector", "JP", ["JP"]),
+            "JP": ProxyGroup("JP", "VLESS", "-", [], delay=80, alive=True),
+        },
+    )
+    monkeypatch.setattr("cproxy.services.why.APIBackend.get_connections", lambda self: [])
+
+    douyin = explain_route(paths, "douyin.com")
+    assert douyin.matched_rule == "GEOSITE,cn,DIRECT"
+    assert douyin.policy_group == "DIRECT"
+
+    hdslb = explain_route(paths, "i0.hdslb.com")
+    assert hdslb.matched_rule == "GEOSITE,cn,DIRECT"
+    assert hdslb.policy_group == "DIRECT"
+
+    github = explain_route(paths, "github.com")
+    assert github.matched_rule == "MATCH,Proxy"
+    assert github.policy_group == "Proxy"
+
+
 def test_export_verge_preprocess_script_and_node_execution(tmp_path):
     out_file = tmp_path / "clash-verge-script.js"
     content = export_verge_script(out_file)
@@ -218,6 +264,9 @@ def test_export_verge_preprocess_script_and_node_execution(tmp_path):
         assert "DOMAIN-SUFFIX,openai.com,Proxy" not in rendered["rules"]
         assert rendered["rules"][0] == "DOMAIN-SUFFIX,google.com,AI-GEMINI"
         assert "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve" in rendered["rules"]
+        idx_geosite = rendered["rules"].index("GEOSITE,cn,DIRECT")
+        idx_geoip = rendered["rules"].index("GEOIP,CN,DIRECT,no-resolve")
+        assert idx_geosite == idx_geoip - 1
         assert "DOMAIN-SUFFIX,featuregates.org,AI-MANUAL" in rendered["rules"]
         assert "DOMAIN-SUFFIX,chatgpt.livekit.cloud,AI-MANUAL" in rendered["rules"]
         assert "DOMAIN,openai-api.arkoselabs.com,AI-MANUAL" in rendered["rules"]
