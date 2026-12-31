@@ -10,7 +10,10 @@ const GEMINI_TEST_URL = "https://www.gstatic.com/generate_204";
 const KEEPALIVE_TEST_URL = "http://cp.cloudflare.com/generate_204";
 const DEFAULT_KEEPALIVE_PORT = 7895;
 const DEFAULT_MAX_AI_MULTIPLIER = 3.0;
-const STAGGERED_AUTO_INTERVALS = [317, 323, 331, 337, 347, 349, 353, 359];
+const STAGGERED_AUTO_INTERVALS = [181, 191, 193, 197, 199, 211, 223, 227];
+const AUTO_BEST_GROUP = "AUTO-BEST";
+const MAX_SUB_AUTO_INTERVAL = 300;
+const DEFAULT_URLTEST_TOLERANCE = 50;
 const AI_GEMINI_REGION_ORDER = ["TW", "KR", "GB", "DE", "FR", "BR", "AE", "AU"];
 const AI_CLAUDE_REGION_ORDER = ["US", "JP", "SG", "GB", "DE", "FR", "TW", "KR"];
 const AI_MANUAL_REGION_ORDER = ["US", "JP", "SG", "KR", "GB", "TW", "FR", "DE"];
@@ -23,6 +26,27 @@ const PANEL_INFO_RE = /剩余流量|套餐到期|距离下次重置|官网|官�
 
 const FOREIGN_DNS_RE =
   /(?:^|\/\/|@)(?:1\.1\.1\.1|1\.0\.0\.1|8\.8\.8\.8|8\.8\.4\.4|9\.9\.9\.9|149\.112\.112\.112|208\.67\.222\.222|208\.67\.220\.220)(?:[:/#?]|$)|cloudflare-dns\.com|dns\.google|dns\.quad9\.net|opendns\.com/i;
+const SELF_LOOP_DNS_RE =
+  /(?:^|\/\/|@)(?:127\.\d+\.\d+\.\d+|0\.0\.0\.0|localhost|\[?::1?\]?)(?:[:/#?]|$)/i;
+const IPV6_LITERAL_DNS_RE =
+  /^(?:(?:udp|tcp|tls|quic):\/\/)?\[?[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:]+\]?(?::\d+)?(?:\/.*)?$/;
+const TRUSTED_DOMESTIC_DNS_RE =
+  /(?:^|\/\/|@)(?:system|223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|119\.28\.28\.28|120\.53\.53\.53|114\.114\.114\.114|114\.114\.115\.115|180\.76\.76\.76|1\.12\.12\.12|180\.184\.1\.1|180\.184\.2\.2|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?:[:/#?]|$)|(?:^|\.|\/\/)(?:alidns\.com|doh\.pub|dnspod\.cn|360\.cn)(?:[:/#?]|$)/i;
+
+function sanitizeDomesticDnsList(list, fallbackList) {
+  if (!Array.isArray(list) || list.length === 0) return [...fallbackList];
+  const filtered = list
+    .map(item => String(item || "").trim())
+    .filter(
+      item =>
+        item &&
+        !SELF_LOOP_DNS_RE.test(item) &&
+        !FOREIGN_DNS_RE.test(item) &&
+        !IPV6_LITERAL_DNS_RE.test(item) &&
+        TRUSTED_DOMESTIC_DNS_RE.test(item)
+    );
+  return filtered.length > 0 ? filtered : [...fallbackList];
+}
 
 const REGION_PATTERNS = [
   ["HK", /🇭🇰|香港|Hong\s*Kong|(?<![A-Za-z0-9])HKG?(?![A-Za-z0-9])|(?<![A-Za-z0-9])HK\d/i],
@@ -349,22 +373,50 @@ function main(config) {
       }
     }
     config.dns["fake-ip-filter"] = curFilter;
-    if (
-      String(config.dns["enhanced-mode"] || "").trim().toLowerCase() === "fake-ip" &&
+    config.dns.ipv6 = false;
+    const hasDomainDoh =
       Array.isArray(config.dns.nameserver) &&
-      config.dns.nameserver.length > 0 &&
-      config.dns.nameserver.every(ns => !FOREIGN_DNS_RE.test(String(ns || "").trim()))
-    ) {
-      delete config.dns.fallback;
-      delete config.dns["fallback-filter"];
-      if (config.dns["respect-rules"] === true) {
-        config.dns["respect-rules"] = false;
+      config.dns.nameserver.some(ns => /^(?:https?|tls):\/\/[a-z]/i.test(String(ns || "").trim()));
+    if (config.dns["default-nameserver"] !== undefined || hasDomainDoh) {
+      config.dns["default-nameserver"] = sanitizeDomesticDnsList(
+        config.dns["default-nameserver"],
+        ["119.29.29.29", "223.5.5.5"]
+      );
+    }
+    config.dns["proxy-server-nameserver"] = sanitizeDomesticDnsList(
+      config.dns["proxy-server-nameserver"],
+      ["223.5.5.5", "119.29.29.29"]
+    );
+    if (Array.isArray(config.dns["direct-nameserver"])) {
+      const cleanedDirect = config.dns["direct-nameserver"]
+        .map(item => String(item || "").trim())
+        .filter(
+          item =>
+            item &&
+            !SELF_LOOP_DNS_RE.test(item) &&
+            !FOREIGN_DNS_RE.test(item) &&
+            !IPV6_LITERAL_DNS_RE.test(item)
+        );
+      if (cleanedDirect.length > 0) {
+        config.dns["direct-nameserver"] = cleanedDirect;
+      } else {
+        delete config.dns["direct-nameserver"];
       }
     }
+    if (
+      !config.dns["enhanced-mode"] ||
+      String(config.dns["enhanced-mode"]).trim().toLowerCase() === "fake-ip"
+    ) {
+      config.dns.nameserver = sanitizeDomesticDnsList(
+        config.dns.nameserver,
+        ["https://223.5.5.5/dns-query", "https://120.53.53.53/dns-query"]
+      );
+      delete config.dns.fallback;
+      delete config.dns["fallback-filter"];
+      config.dns["respect-rules"] = false;
+    }
   }
-  if (!(config.dns && config.dns.ipv6 === true)) {
-    config.ipv6 = false;
-  }
+  config.ipv6 = false;
   if (config.tun && typeof config.tun === "object") {
     if (!config.tun.stack || config.tun.stack === "gvisor") {
       config.tun.stack = "system";
@@ -494,7 +546,23 @@ function main(config) {
     },
   ];
 
+  const autoBestAllValid = rawProxiesList
+    .filter(p => p && p.name && !isLocalLoopbackProxy(p))
+    .map(p => String(p.name))
+    .filter(n => n && !isPanelInfoNode(n));
+  const autoBestNormal = autoBestAllValid.filter(n => parseMultiplier(n) < DEFAULT_MAX_AI_MULTIPLIER);
+  const autoBestLeaves = autoBestNormal.length > 0 ? autoBestNormal : autoBestAllValid;
+
   const aiGroups = [
+    {
+      name: AUTO_BEST_GROUP,
+      type: "url-test",
+      proxies: autoBestLeaves,
+      url: TEST_URL,
+      interval: 180,
+      tolerance: DEFAULT_URLTEST_TOLERANCE,
+      lazy: false,
+    },
     { name: "AI-US", type: "fallback", proxies: usProxies, url: TEST_URL, interval: 283 },
     { name: "AI-SG", type: "fallback", proxies: sgProxies, url: TEST_URL, interval: 293 },
     { name: "AI-AUTO", type: "fallback", proxies: ["AI-US", "AI-SG"], url: TEST_URL, interval: 307 },
@@ -546,6 +614,7 @@ function main(config) {
   ];
 
   const managedNames = new Set([
+    AUTO_BEST_GROUP,
     "AI-US",
     "AI-SG",
     "AI-AUTO",
@@ -559,7 +628,7 @@ function main(config) {
   const rawGroups = Array.isArray(config["proxy-groups"]) ? config["proxy-groups"] : [];
   const filteredGroups = rawGroups.filter(g => g && !managedNames.has(String(g.name || "")));
 
-  // 清理自动测速组伪节点、升级 HTTPS 测速 URL 并错峰 300s 周期
+  // 清理自动测速组伪节点、升级 HTTPS 测速 URL、收敛超长测速周期并补齐 url-test 防抖 tolerance
   let staggerIdx = 0;
   for (const group of filteredGroups) {
     if (!group || typeof group !== "object") continue;
@@ -571,13 +640,44 @@ function main(config) {
       }
     }
     if (["url-test", "urltest", "fallback", "load-balance", "loadbalance"].includes(gtype)) {
-      if (typeof group.url === "string" && group.url.trim().toLowerCase().startsWith("http://")) {
+      if (!group.url || (typeof group.url === "string" && group.url.trim().toLowerCase().startsWith("http://"))) {
         group.url = TEST_URL;
       }
-      if (group.interval === 300) {
+      if (
+        typeof group.interval !== "number" ||
+        !Number.isFinite(group.interval) ||
+        group.interval <= 0 ||
+        group.interval >= MAX_SUB_AUTO_INTERVAL
+      ) {
         group.interval = STAGGERED_AUTO_INTERVALS[staggerIdx % STAGGERED_AUTO_INTERVALS.length];
         staggerIdx += 1;
       }
+      if (["url-test", "urltest"].includes(gtype) && (typeof group.tolerance !== "number" || group.tolerance < 30)) {
+        group.tolerance = DEFAULT_URLTEST_TOLERANCE;
+      }
+    }
+  }
+
+  // 将全局 AUTO-BEST 置顶挂载到 MATCH/FINAL 指向的主选择组（跳过纯面板信息占位组）
+  const preRules = Array.isArray(config.rules) ? config.rules : [];
+  let matchGroupName = "";
+  for (const r of preRules) {
+    if (typeof r !== "string") continue;
+    const m = r.trim().match(/^(?:MATCH|FINAL),\s*(.+)$/i);
+    if (m && m[1]) {
+      matchGroupName = m[1].trim();
+      break;
+    }
+  }
+  if (matchGroupName && !["DIRECT", "REJECT", "REJECT-DROP"].includes(matchGroupName.toUpperCase())) {
+    const matchGroup = filteredGroups.find(g => g && String(g.name || "") === matchGroupName);
+    if (
+      matchGroup &&
+      ["select", "selector"].includes(String(matchGroup.type || "").toLowerCase()) &&
+      Array.isArray(matchGroup.proxies) &&
+      matchGroup.proxies.some(m => !isPanelInfoNode(m))
+    ) {
+      matchGroup.proxies = [AUTO_BEST_GROUP, ...matchGroup.proxies.filter(m => m !== AUTO_BEST_GROUP)];
     }
   }
 

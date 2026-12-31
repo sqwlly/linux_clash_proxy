@@ -76,9 +76,14 @@ const fullCfg = {
     { name: "🇺🇸 United States 01 | 1X", type: "vless", server: "us.example.com", port: 443, network: "ws" },
     { name: "🇹🇼 Taiwan 01 | 1X", type: "vless", server: "tw.example.com", port: 443, network: "ws" },
     { name: "🇯🇵 Japan 01 | IEPL", type: "vless", server: "jp.example.com", port: 443, network: "tcp" },
+    { name: "🇯🇵 Japan 99 | 5X", type: "vless", server: "jp5.example.com", port: 443, network: "tcp" },
     { name: "剩余流量: 99GB", type: "ss", server: "info.example.com", port: 80 },
   ],
-  "proxy-groups": [{ name: "Proxy", type: "select", proxies: ["🇭🇰 Hong Kong 01"] }],
+  "proxy-groups": [
+    { name: "Proxy", type: "select", proxies: ["🇭🇰 Hong Kong 01"] },
+    { name: "AutoSlow", type: "url-test", interval: 86400, proxies: ["🇭🇰 Hong Kong 01"] },
+    { name: "FallbackSlow", type: "fallback", interval: 7200, proxies: ["🇭🇰 Hong Kong 01"] },
+  ],
   rules: [
     "DOMAIN-SUFFIX,anthropic.com,Proxy,no-resolve",
     "DOMAIN-SUFFIX,challenges.cloudflare.com,AI-MANUAL",
@@ -89,6 +94,19 @@ const fullCfg = {
 };
 const out = main(structuredClone(fullCfg));
 const groupMap = Object.fromEntries(out["proxy-groups"].map((g) => [g.name, g]));
+assert.ok(groupMap["AUTO-BEST"]);
+assert.equal(groupMap["AUTO-BEST"].type, "url-test");
+assert.equal(groupMap["AUTO-BEST"].interval, 180);
+assert.equal(groupMap["AUTO-BEST"].tolerance, 50);
+assert.equal(groupMap["AUTO-BEST"].lazy, false);
+assert.ok(!groupMap["AUTO-BEST"].proxies.includes("剩余流量: 99GB"));
+assert.ok(!groupMap["AUTO-BEST"].proxies.includes("🇯🇵 Japan 99 | 5X"));
+assert.ok(groupMap["AUTO-BEST"].proxies.includes("🇯🇵 Japan 01 | IEPL"));
+assert.ok(groupMap["AUTO-BEST"].proxies.includes("🇺🇸 United States 01 | 1X"));
+assert.equal(groupMap["Proxy"].proxies[0], "AUTO-BEST");
+assert.ok(groupMap["AutoSlow"].interval > 0 && groupMap["AutoSlow"].interval < 300);
+assert.equal(groupMap["AutoSlow"].tolerance, 50);
+assert.ok(groupMap["FallbackSlow"].interval > 0 && groupMap["FallbackSlow"].interval < 300);
 assert.ok(groupMap["AI-GEMINI"]);
 assert.ok(groupMap["AI-CLAUDE"]);
 assert.ok(groupMap["AI-MANUAL"]);
@@ -117,9 +135,11 @@ assert.ok(idxClaude < idxAgy, "AI-CLAUDE rules must precede PROCESS-NAME,agy,AI-
 assert.ok(idxPytorch < idxAgy, "bulk download DIRECT rules must precede PROCESS-NAME,agy,AI-MANUAL");
 assert.ok(idxLan < idxAgy, "LAN/loopback DIRECT rules must precede PROCESS-NAME,agy,AI-MANUAL");
 
-// 7. Fake-IP domestic DNS strips fallback/fallback-filter & disables respect-rules;
-//    foreign DNS preserves them; pre-existing GEOSITE,CN,DIRECT deduplicates to GEOSITE,cn,DIRECT.
+// 7. Fake-IP DNS hardening across CyberGuard, Basic, and Kuromis airport patterns;
+//    pre-existing GEOSITE,CN,DIRECT deduplicates to GEOSITE,cn,DIRECT.
 const baseProxies = [{ name: "🇺🇸 United States 01 | 1X", type: "vless", server: "us.example.com", port: 443, network: "ws" }];
+
+// 7a. CyberGuard pattern
 const domesticDnsCfg = main({
   proxies: structuredClone(baseProxies),
   dns: {
@@ -138,17 +158,41 @@ assert.equal(domesticDnsCfg.rules.filter((r) => /^GEOSITE,\s*cn,\s*DIRECT/i.test
 assert.ok(domesticDnsCfg.rules.includes("GEOSITE,cn,DIRECT"));
 assert.ok(!domesticDnsCfg.rules.includes("GEOSITE,CN,DIRECT"));
 
-const foreignDnsCfg = main({
+// 7b. Basic-904699 pattern (mixed 8.8.8.8 in nameserver + foreign DoH fallback)
+const basicDnsCfg = main({
   proxies: structuredClone(baseProxies),
   dns: {
     "enhanced-mode": "fake-ip",
-    nameserver: ["8.8.8.8", "https://doh.pub/dns-query"],
-    fallback: ["1.1.1.1"],
+    nameserver: ["https://doh.pub/dns-query", "https://dns.alidns.com/dns-query", "8.8.8.8"],
+    fallback: ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
     "respect-rules": true,
   },
   rules: ["MATCH,Proxy"],
 });
-assert.deepEqual(foreignDnsCfg.dns.fallback, ["1.1.1.1"]);
-assert.equal(foreignDnsCfg.dns["respect-rules"], true);
+assert.deepEqual([...basicDnsCfg.dns.nameserver], ["https://doh.pub/dns-query", "https://dns.alidns.com/dns-query"]);
+assert.deepEqual([...basicDnsCfg.dns["default-nameserver"]], ["119.29.29.29", "223.5.5.5"]);
+assert.equal(basicDnsCfg.dns.fallback, undefined);
+assert.equal(basicDnsCfg.dns["respect-rules"], false);
+
+// 7c. Kuromis pattern (ipv6: true, self-loop proxy-server-nameserver, private airport DoH, IPv6 DNS literal)
+const kuromisDnsCfg = main({
+  ipv6: true,
+  proxies: structuredClone(baseProxies),
+  dns: {
+    ipv6: true,
+    "enhanced-mode": "fake-ip",
+    "default-nameserver": ["119.29.29.29", "2402:4e00::"],
+    "proxy-server-nameserver": ["udp://127.0.0.1:7874"],
+    "direct-nameserver": ["system", "119.29.29.29", "2402:4e00::"],
+    nameserver: ["https://private-airport.example:44443/dns-query/fake-token"],
+  },
+  rules: ["MATCH,Proxy"],
+});
+assert.equal(kuromisDnsCfg.ipv6, false);
+assert.equal(kuromisDnsCfg.dns.ipv6, false);
+assert.deepEqual([...kuromisDnsCfg.dns["default-nameserver"]], ["119.29.29.29"]);
+assert.deepEqual([...kuromisDnsCfg.dns["proxy-server-nameserver"]], ["223.5.5.5", "119.29.29.29"]);
+assert.deepEqual([...kuromisDnsCfg.dns["direct-nameserver"]], ["system", "119.29.29.29"]);
+assert.deepEqual([...kuromisDnsCfg.dns.nameserver], ["https://223.5.5.5/dns-query", "https://120.53.53.53/dns-query"]);
 
 console.log("clash_verge_script_test.mjs: PASS");

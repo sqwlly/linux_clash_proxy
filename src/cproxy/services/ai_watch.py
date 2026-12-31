@@ -938,6 +938,30 @@ def record_external_automatic_switch(
         invalidate_probe_state_cache()
 
 
+def reset_watch_circuits_for_profile_switch(paths: AppPaths) -> None:
+    """切换机场订阅后清空旧机场遗留的熔断、退避与失败计数，避免新订阅被旧状态拖住。"""
+    path = ai_watch_state_file(paths)
+    lock_path = path.with_name(f"{path.name}.lock")
+    with _WATCH_STATE_LOCK, _advisory_file_lock(lock_path):
+        if not path.exists():
+            return
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(loaded, dict):
+            return
+        loaded.pop("shared_circuit_open_until", None)
+        for grp in (AI_MANUAL_GROUP, AI_GEMINI_GROUP, AI_CLAUDE_GROUP):
+            gs = loaded.get(grp)
+            if not isinstance(gs, dict):
+                continue
+            for key in ("circuit_open_until", "last_switch_ts", "switch_history", "fail_node", "fail_count", "cooldown"):
+                gs.pop(key, None)
+        _atomic_write_text(path, json.dumps(loaded, ensure_ascii=False), mode=0o600)
+        invalidate_probe_state_cache()
+
+
 _AGY_GLOG_PREFIX = (
     r"^(?:(?:ERROR|WARNING):\s+logging\s+before\s+google\.Init:\s+)?[IWE](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\.(\d+)\s+"
 )

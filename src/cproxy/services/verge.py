@@ -562,6 +562,7 @@ def try_hot_reload_verge_runtime(
 
     if (
         not force
+        and "AUTO-BEST" in groups_map
         and "AI-MANUAL-KEEPALIVE" in groups_map
         and "AI-GEMINI-KEEPALIVE" in groups_map
         and "AI-CLAUDE" in groups_map
@@ -685,7 +686,7 @@ def try_hot_reload_verge_runtime(
         if not isinstance(grp, dict) or not isinstance(grp.get("proxies"), list):
             continue
         gname = str(grp.get("name") or "")
-        if gname in ("AI-US", "AI-SG") and active_bans:
+        if gname in ("AI-US", "AI-SG", "AUTO-BEST") and active_bans:
             grp["proxies"] = filter_unbanned_nodes([str(x) for x in grp["proxies"]], active_bans, keep_fallback=True)
         elif gname == "AI-MANUAL":
             raw_members = [str(x) for x in grp["proxies"]]
@@ -945,6 +946,160 @@ def _record_daemon_heartbeat_locked(
     _save_daemon_state(paths, state)
 
 
+_NON_LEAF_GROUP_TYPES = frozenset(
+    {
+        "direct",
+        "reject",
+        "rejectdrop",
+        "pass",
+        "compatible",
+        "selector",
+        "select",
+        "urltest",
+        "url-test",
+        "fallback",
+        "loadbalance",
+        "load-balance",
+    }
+)
+_NON_LEAF_PROXY_NAMES = frozenset({"DIRECT", "REJECT", "GLOBAL", "H2-KEEPALIVE", "MITM-ADBLOCK"})
+_GENERAL_PROBE_URL = "https://cp.cloudflare.com/generate_204"
+
+
+def _detect_match_group_name(raw_rules: Any) -> str | None:
+    """从 `/rules` 响应（字典列表）或字符串规则列表中提取 MATCH/FINAL 指向的主策略组名。"""
+    if not isinstance(raw_rules, list):
+        return None
+    for rule in raw_rules:
+        if isinstance(rule, dict):
+            rtype = str(rule.get("type") or "").strip().lower()
+            if rtype in ("match", "final"):
+                proxy = str(rule.get("proxy") or "").strip()
+                if proxy and proxy.upper() not in ("DIRECT", "REJECT", "REJECT-DROP"):
+                    return proxy
+        elif isinstance(rule, str):
+            m = re.match(r"^(?:MATCH|FINAL),\s*(.+)$", rule.strip(), flags=re.IGNORECASE)
+            if m:
+                proxy = m.group(1).strip()
+                if proxy and proxy.upper() not in ("DIRECT", "REJECT", "REJECT-DROP"):
+                    return proxy
+    return None
+
+
+def _leaf_fingerprint(groups_map: dict[str, Any]) -> frozenset[str]:
+    """生成当前订阅叶子节点集合指纹，用于无感检测 Clash Verge 切换机场订阅。"""
+    leaves: set[str] = set()
+    for name, grp in groups_map.items():
+        if not name or name in _NON_LEAF_PROXY_NAMES:
+            continue
+        if getattr(grp, "candidates", None):
+            continue
+        gtype = str(getattr(grp, "type", "") or "").strip().lower()
+        if gtype in _NON_LEAF_GROUP_TYPES:
+            continue
+        leaves.add(str(name))
+    return frozenset(leaves)
+
+
+def heal_verge_general_egress(
+    paths: AppPaths,
+    api: APIBackend,
+    groups_map: dict[str, Any] | None = None,
+    *,
+    force_auto_best: bool = False,
+    fail_counts: dict[str, int] | None = None,
+) -> str | None:
+    """为 MATCH 指向的日常海外主组提供跨机场自愈：切订阅时自动切入 AUTO-BEST，平时尊重健康手动选择并在连续死节点时兜底回切。"""
+    _ = paths
+    if not callable(getattr(api, "get_rules", None)) or not callable(getattr(api, "switch_group", None)):
+        return None
+    from .nodelist import is_panel_info_node
+
+    if groups_map is None:
+        groups_map = api.get_groups()
+    if not isinstance(groups_map, dict):
+        return None
+    rules_payload = api.get_rules()
+    raw_rules = rules_payload.get("rules") if isinstance(rules_payload, dict) else None
+    match_group = _detect_match_group_name(raw_rules)
+    if not match_group or match_group not in groups_map:
+        return None
+    mgrp = groups_map[match_group]
+    if str(getattr(mgrp, "type", "") or "").strip().lower() not in {"select", "selector"}:
+        return None
+    candidates = [str(c) for c in (getattr(mgrp, "candidates", None) or ()) if c]
+    if "AUTO-BEST" in candidates:
+        auto_target: str | None = "AUTO-BEST"
+    else:
+        auto_target = next(
+            (
+                c
+                for c in candidates
+                if c in groups_map
+                and str(getattr(groups_map[c], "type", "") or "").strip().lower() in {"urltest", "url-test", "fallback"}
+            ),
+            None,
+        )
+    if auto_target is None:
+        return None
+
+    def _probe_auto_group() -> None:
+        gdelay_fn = getattr(api, "group_delay_test", None)
+        if callable(gdelay_fn):
+            try:
+                gdelay_fn(auto_target, _GENERAL_PROBE_URL, 3000)
+            except Exception:
+                pass
+
+    cur = str(getattr(mgrp, "current", "") or "")
+    if force_auto_best or is_panel_info_node(cur):
+        _probe_auto_group()
+        if cur != auto_target:
+            api.switch_group(match_group, auto_target)
+        if fail_counts is not None:
+            fail_counts[match_group] = 0
+        return auto_target
+
+    if cur == auto_target:
+        leaf = resolve_current_leaf(groups_map, auto_target)
+        leaf_obj = groups_map.get(leaf) if leaf else None
+        if leaf_obj is not None and (leaf_obj.alive is False or leaf_obj.delay == 0):
+            _probe_auto_group()
+        if fail_counts is not None:
+            fail_counts[match_group] = 0
+        return None
+
+    leaf = resolve_current_leaf(groups_map, match_group)
+    leaf_obj = groups_map.get(leaf) if leaf else None
+    if leaf_obj is None or (leaf_obj.alive is not False and (leaf_obj.delay is None or leaf_obj.delay > 0)):
+        if fail_counts is not None:
+            fail_counts[match_group] = 0
+        return None
+
+    delay_fn = getattr(api, "delay_test", None)
+    if callable(delay_fn) and leaf:
+        try:
+            probe_res = delay_fn(leaf, _GENERAL_PROBE_URL, 3000)
+            probe_delay = int((probe_res or {}).get("delay") or 0)
+            if probe_delay > 0:
+                if fail_counts is not None:
+                    fail_counts[match_group] = 0
+                return None
+        except Exception:
+            pass
+
+    cnt = (fail_counts.get(match_group, 0) + 1) if fail_counts is not None else 2
+    if fail_counts is not None:
+        fail_counts[match_group] = cnt
+    if cnt >= 2:
+        _probe_auto_group()
+        api.switch_group(match_group, auto_target)
+        if fail_counts is not None:
+            fail_counts[match_group] = 0
+        return auto_target
+    return None
+
+
 class VergeDaemonService:
     """Clash Verge 旁路守护进程：周期采样连接时序、执行语义看门狗与稳定度重排。"""
 
@@ -966,6 +1121,12 @@ class VergeDaemonService:
             sync_manual_verge_preferences(self.paths, api, dry_run=dry_run)
         except Exception:
             pass
+
+        if not dry_run:
+            try:
+                heal_verge_general_egress(self.paths, api)
+            except Exception:
+                pass
 
         watch_svc = AIWatchService(self.paths)
         try:
@@ -1119,6 +1280,11 @@ class VergeDaemonService:
             last_rebalance_ts = 0.0
             last_keepalive_mount_check_ts = 0.0
             last_prefer_sync_ts = 0.0
+            last_profile_fp: frozenset[str] | None = None
+            last_verge_yaml_mtime: float | None = None
+            general_fail_counts: dict[str, int] = {}
+            verge_source_dir = discover_clash_verge_config().source_dir
+            verge_yaml_path = (verge_source_dir / "clash-verge.yaml") if verge_source_dir else None
             ticks = 0
             api = APIBackend(self.paths)
 
@@ -1156,60 +1322,37 @@ class VergeDaemonService:
                             sync_manual_verge_preferences(self.paths, api, dry_run=dry_run)
                         except Exception:
                             pass
-                    if eff_keepalive and (now - last_keepalive_mount_check_ts) >= 60.0:
+                    yaml_changed = False
+                    if verge_yaml_path is not None:
+                        try:
+                            cur_mtime: float | None = verge_yaml_path.stat().st_mtime
+                        except OSError:
+                            cur_mtime = None
+                        if cur_mtime is not None and last_verge_yaml_mtime is not None and cur_mtime != last_verge_yaml_mtime:
+                            yaml_changed = True
+                        if cur_mtime is not None:
+                            last_verge_yaml_mtime = cur_mtime
+                    if (
+                        yaml_changed
+                        or last_profile_fp is None
+                        or (eff_keepalive and (now - last_keepalive_mount_check_ts) >= 60.0)
+                    ):
                         last_keepalive_mount_check_ts = now
                         try:
-                            from .ai_watch import has_any_inflight_ai_connection
+                            from .ai_watch import has_any_inflight_ai_connection, reset_watch_circuits_for_profile_switch
                             from .ban import is_node_banned, load_active_bans
 
                             gmap = api.get_groups()
+                            cur_fp = _leaf_fingerprint(gmap)
+                            profile_switched = bool(cur_fp and last_profile_fp is not None and cur_fp != last_profile_fp)
+                            if cur_fp:
+                                last_profile_fp = cur_fp
                             need_keepalive_mount = "AI-MANUAL" in gmap and (
-                                "AI-MANUAL-KEEPALIVE" not in gmap
+                                "AUTO-BEST" not in gmap
+                                or "AI-MANUAL-KEEPALIVE" not in gmap
                                 or "AI-CLAUDE" not in gmap
                                 or "AI-CLAUDE-KEEPALIVE" not in gmap
                             )
-                            active_bans = load_active_bans(self.paths, now=now)
-                            gem_obj = gmap.get("AI-GEMINI")
-                            gem_cands = [c for c in (gem_obj.candidates if gem_obj else []) if c and c != "AI-AUTO"]
-                            geo_blocked_cands = tuple(
-                                sorted(c for c in gem_cands if is_gemini_geo_blocked(c, self.paths, now=now))
-                            )
-                            claude_obj = gmap.get("AI-CLAUDE")
-                            claude_cands = [c for c in (claude_obj.candidates if claude_obj else []) if c and c != "AI-AUTO"]
-                            claude_blocked_cands = tuple(
-                                sorted(c for c in claude_cands if is_claude_blocked(c, self.paths, now=now))
-                            )
-                            bans_sig = (
-                                tuple((b.pattern, b.expires_at) for b in active_bans),
-                                geo_blocked_cands,
-                                claude_blocked_cands,
-                            )
-                            need_ban_evict = False
-                            if (active_bans or geo_blocked_cands or claude_blocked_cands) and bans_sig != last_synced_bans_sig:
-                                for gname in ("AI-MANUAL", "AI-GEMINI", "AI-CLAUDE"):
-                                    gobj = gmap.get(gname)
-                                    cands = [c for c in (gobj.candidates if gobj else []) if c and c != "AI-AUTO"]
-                                    if len(cands) > 1 and active_bans and any(
-                                        is_node_banned(c, active_bans) for c in cands
-                                    ):
-                                        need_ban_evict = True
-                                        break
-                                if (
-                                    not need_ban_evict
-                                    and len(gem_cands) > len(geo_blocked_cands)
-                                    and gem_cands
-                                    and gem_cands[0] in geo_blocked_cands
-                                ):
-                                    need_ban_evict = True
-                                if (
-                                    not need_ban_evict
-                                    and len(claude_cands) > len(claude_blocked_cands)
-                                    and claude_cands
-                                    and claude_cands[0] in claude_blocked_cands
-                                ):
-                                    need_ban_evict = True
-                                if not need_ban_evict:
-                                    last_synced_bans_sig = bans_sig
                             need_rule_heal = False
                             if "AI-MANUAL" in gmap and callable(getattr(api, "get_rules", None)):
                                 try:
@@ -1219,11 +1362,84 @@ class VergeDaemonService:
                                     )
                                 except Exception:
                                     need_rule_heal = False
-                            if (need_keepalive_mount or need_ban_evict or need_rule_heal) and not has_any_inflight_ai_connection(
-                                self.paths, api
-                            ):
-                                if try_hot_reload_verge_runtime(self.paths, force=(need_ban_evict or need_rule_heal)):
-                                    last_synced_bans_sig = bans_sig
+                            if profile_switched and not dry_run:
+                                try:
+                                    sync_manual_verge_preferences(self.paths, api, dry_run=False)
+                                except Exception:
+                                    pass
+                                try:
+                                    reset_watch_circuits_for_profile_switch(self.paths)
+                                except Exception:
+                                    pass
+                                if eff_keepalive and (need_keepalive_mount or need_rule_heal):
+                                    if try_hot_reload_verge_runtime(self.paths, force=True):
+                                        gmap = api.get_groups()
+                                        need_keepalive_mount = False
+                                        need_rule_heal = False
+                                try:
+                                    heal_verge_general_egress(
+                                        self.paths,
+                                        api,
+                                        gmap,
+                                        force_auto_best=True,
+                                        fail_counts=general_fail_counts,
+                                    )
+                                except Exception:
+                                    pass
+                                last_watch_ts = 0.0
+                                last_rebalance_ts = 0.0
+                            if eff_keepalive:
+                                active_bans = load_active_bans(self.paths, now=now)
+                                gem_obj = gmap.get("AI-GEMINI")
+                                gem_cands = [c for c in (gem_obj.candidates if gem_obj else []) if c and c != "AI-AUTO"]
+                                geo_blocked_cands = tuple(
+                                    sorted(c for c in gem_cands if is_gemini_geo_blocked(c, self.paths, now=now))
+                                )
+                                claude_obj = gmap.get("AI-CLAUDE")
+                                claude_cands = [c for c in (claude_obj.candidates if claude_obj else []) if c and c != "AI-AUTO"]
+                                claude_blocked_cands = tuple(
+                                    sorted(c for c in claude_cands if is_claude_blocked(c, self.paths, now=now))
+                                )
+                                bans_sig = (
+                                    tuple((b.pattern, b.expires_at) for b in active_bans),
+                                    geo_blocked_cands,
+                                    claude_blocked_cands,
+                                )
+                                need_ban_evict = False
+                                if (
+                                    (active_bans or geo_blocked_cands or claude_blocked_cands)
+                                    and bans_sig != last_synced_bans_sig
+                                ):
+                                    for gname in ("AI-MANUAL", "AI-GEMINI", "AI-CLAUDE"):
+                                        gobj = gmap.get(gname)
+                                        cands = [c for c in (gobj.candidates if gobj else []) if c and c != "AI-AUTO"]
+                                        if len(cands) > 1 and active_bans and any(
+                                            is_node_banned(c, active_bans) for c in cands
+                                        ):
+                                            need_ban_evict = True
+                                            break
+                                    if (
+                                        not need_ban_evict
+                                        and len(gem_cands) > len(geo_blocked_cands)
+                                        and gem_cands
+                                        and gem_cands[0] in geo_blocked_cands
+                                    ):
+                                        need_ban_evict = True
+                                    if (
+                                        not need_ban_evict
+                                        and len(claude_cands) > len(claude_blocked_cands)
+                                        and claude_cands
+                                        and claude_cands[0] in claude_blocked_cands
+                                    ):
+                                        need_ban_evict = True
+                                    if not need_ban_evict:
+                                        last_synced_bans_sig = bans_sig
+                                if (
+                                    (need_keepalive_mount or need_ban_evict or need_rule_heal)
+                                    and not has_any_inflight_ai_connection(self.paths, api)
+                                ):
+                                    if try_hot_reload_verge_runtime(self.paths, force=(need_ban_evict or need_rule_heal)):
+                                        last_synced_bans_sig = bans_sig
                         except Exception:
                             pass
 
@@ -1245,6 +1461,16 @@ class VergeDaemonService:
                             if reb_err:
                                 tick_report.warnings.append(reb_err)
                         if due_watch:
+                            if not dry_run:
+                                try:
+                                    heal_verge_general_egress(
+                                        self.paths,
+                                        api,
+                                        force_auto_best=False,
+                                        fail_counts=general_fail_counts,
+                                    )
+                                except Exception:
+                                    pass
                             try:
                                 tick_report.watch_report = AIWatchService(self.paths).watch(dry_run=dry_run)
                             except (Exception, SystemExit) as exc:

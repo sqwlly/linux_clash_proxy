@@ -253,8 +253,9 @@ def sync_manual_verge_preferences(
         live_fixed = str(getattr(gobj, "fixed", None) or "").strip()
         live_current = str(getattr(gobj, "current", None) or "").strip()
         known = synced_fixed.get(group_name)
+        cands = tuple(str(x) for x in (gobj.candidates or ()) if x)
 
-        if known is None:
+        if known is None or (cands and known not in cands):
             baseline = live_fixed or (live_current if live_current and live_current != "-" else "")
             if baseline:
                 synced_fixed[group_name] = baseline

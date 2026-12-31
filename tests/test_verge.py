@@ -2644,4 +2644,159 @@ def test_windows_background_subprocesses_never_spawn_console_window(tmp_path, mo
     assert "if (-not $HasPythonw)" in ps1
 
 
+def test_cross_airport_profile_switch_does_not_pollute_prefer_and_heals_general_egress(tmp_path):
+    from cproxy.services.ai_prefer import record_cproxy_fixed_selection, sync_manual_verge_preferences
+    from cproxy.services.ai_watch import ai_watch_state_file, reset_watch_circuits_for_profile_switch
+    from cproxy.services.verge import heal_verge_general_egress
+
+    paths = _paths(tmp_path)
+    verge_dir = tmp_path / "verge"
+    (verge_dir / "profiles").mkdir(parents=True, exist_ok=True)
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
+
+    initial_prefer = ["JP", "US", "SG"]
+    config_file(paths).write_text(
+        yaml.safe_dump(
+            {
+                "mixed-port": 7897,
+                "verge-mode": True,
+                "ai-manual-prefer": initial_prefer,
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. 基线来自机场 A 的节点 🇺🇸 United States丨01；切到机场 B 后 Clash Verge 恢复了旧 selected 🇯🇵日本 03，
+    #    因基线不在机场 B 候选中，sync_manual_verge_preferences 只能重建基线，不得污染 config.yaml。
+    record_cproxy_fixed_selection(paths, "AI-MANUAL", "🇺🇸 United States丨01")
+    airport_b_state = {"manual_fixed": "🇯🇵日本 03"}
+
+    class _FakePreferAPI:
+        def get_groups(self):
+            return {
+                "AI-MANUAL": ProxyGroup(
+                    "AI-MANUAL",
+                    "Fallback",
+                    airport_b_state["manual_fixed"],
+                    ["🇯🇵日本 03", "🇯🇵日本 06 | 推荐"],
+                    fixed=airport_b_state["manual_fixed"],
+                ),
+                "🇯🇵日本 03": ProxyGroup("🇯🇵日本 03", "Vless", "-", [], alive=True, delay=120),
+                "🇯🇵日本 06 | 推荐": ProxyGroup("🇯🇵日本 06 | 推荐", "Vless", "-", [], alive=True, delay=95),
+            }
+
+    assert sync_manual_verge_preferences(paths, _FakePreferAPI(), verge_dir=verge_dir) == {}
+    assert yaml.safe_load(config_file(paths).read_text(encoding="utf-8"))["ai-manual-prefer"] == initial_prefer
+
+    # 2. 在机场 B 内真实手动点选新节点后，应正常同步到 config.yaml。
+    airport_b_state["manual_fixed"] = "🇯🇵日本 06 | 推荐"
+    synced = sync_manual_verge_preferences(paths, _FakePreferAPI(), verge_dir=verge_dir)
+    assert synced == {"AI-MANUAL": ["🇯🇵日本 06 | 推荐", "JP", "US", "SG"]}
+    assert yaml.safe_load(config_file(paths).read_text(encoding="utf-8"))["ai-manual-prefer"] == [
+        "🇯🇵日本 06 | 推荐",
+        "JP",
+        "US",
+        "SG",
+    ]
+
+    # 3. heal_verge_general_egress：切订阅时强制测速并切入 AUTO-BEST；平时尊重健康手动节点，连续 2 次死节点才回切。
+    switches: list[tuple[str, str]] = []
+    group_probes: list[str] = []
+    egress_state = {"main_cur": "🇯🇵日本 01", "leaf_alive": True, "leaf_delay": 100, "probe_delay": 0}
+
+    class _FakeGeneralAPI:
+        def get_rules(self):
+            return {"rules": [{"type": "Match", "payload": "", "proxy": "CyberGuard"}]}
+
+        def get_groups(self):
+            return {
+                "CyberGuard": ProxyGroup(
+                    "CyberGuard",
+                    "Selector",
+                    egress_state["main_cur"],
+                    ["AUTO-BEST", "🇯🇵日本 01"],
+                ),
+                "AUTO-BEST": ProxyGroup(
+                    "AUTO-BEST",
+                    "URLTest",
+                    "🇹🇼台湾 02",
+                    ["🇹🇼台湾 02", "🇯🇵日本 01"],
+                ),
+                "🇯🇵日本 01": ProxyGroup(
+                    "🇯🇵日本 01",
+                    "Vless",
+                    "-",
+                    [],
+                    alive=egress_state["leaf_alive"],
+                    delay=egress_state["leaf_delay"],
+                ),
+                "🇹🇼台湾 02": ProxyGroup("🇹🇼台湾 02", "Vless", "-", [], alive=True, delay=55),
+            }
+
+        def group_delay_test(self, group_name, url, timeout):
+            group_probes.append(group_name)
+            return {"🇹🇼台湾 02": 55}
+
+        def delay_test(self, target_name, url, timeout):
+            return {"delay": egress_state["probe_delay"]}
+
+        def switch_group(self, group_name, target_name):
+            switches.append((group_name, target_name))
+            if group_name == "CyberGuard":
+                egress_state["main_cur"] = target_name
+
+    gapi = _FakeGeneralAPI()
+    fail_counts: dict[str, int] = {}
+    assert heal_verge_general_egress(paths, gapi, force_auto_best=False, fail_counts=fail_counts) is None
+    assert switches == []
+
+    egress_state["leaf_alive"] = False
+    egress_state["leaf_delay"] = 0
+    assert heal_verge_general_egress(paths, gapi, force_auto_best=False, fail_counts=fail_counts) is None
+    assert switches == []
+    assert heal_verge_general_egress(paths, gapi, force_auto_best=False, fail_counts=fail_counts) == "AUTO-BEST"
+    assert switches == [("CyberGuard", "AUTO-BEST")]
+    assert group_probes == ["AUTO-BEST"]
+
+    egress_state["main_cur"] = "🇯🇵日本 01"
+    egress_state["leaf_alive"] = True
+    egress_state["leaf_delay"] = 100
+    assert heal_verge_general_egress(paths, gapi, force_auto_best=True, fail_counts=fail_counts) == "AUTO-BEST"
+    assert switches[-1] == ("CyberGuard", "AUTO-BEST")
+    assert len(group_probes) == 2
+
+    # 4. reset_watch_circuits_for_profile_switch 清理熔断/退避/失败计数，保留 geo_blocked/claude_blocked 缓存。
+    watch_file = ai_watch_state_file(paths)
+    watch_file.write_text(
+        json.dumps(
+            {
+                "shared_circuit_open_until": 9999999999.0,
+                "gemini_geo_blocked": {"bad-geo": 123.0},
+                "claude_blocked": {"bad-claude": 456.0},
+                "AI-MANUAL": {
+                    "circuit_open_until": 9999999999.0,
+                    "last_switch_ts": 123.0,
+                    "switch_history": [123.0],
+                    "fail_node": "old-node",
+                    "fail_count": 5,
+                    "cooldown": {"old-node": 123.0},
+                    "last_verdict": "dead",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    reset_watch_circuits_for_profile_switch(paths)
+    cleaned_watch = json.loads(watch_file.read_text(encoding="utf-8"))
+    assert "shared_circuit_open_until" not in cleaned_watch
+    assert cleaned_watch["gemini_geo_blocked"] == {"bad-geo": 123.0}
+    assert cleaned_watch["claude_blocked"] == {"bad-claude": 456.0}
+    for k in ("circuit_open_until", "last_switch_ts", "switch_history", "fail_node", "fail_count", "cooldown"):
+        assert k not in cleaned_watch["AI-MANUAL"]
+
+
+
 

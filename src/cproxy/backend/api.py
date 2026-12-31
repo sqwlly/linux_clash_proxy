@@ -795,6 +795,26 @@ class APIBackend:
         )
         return self.request("GET", f"/proxies/{quote(target_name, safe='')}/delay?{query}", request_timeout=effective_timeout)
 
+    def group_delay_test(
+        self,
+        group_name: str,
+        url: str,
+        timeout: int,
+        *,
+        request_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        query = urlencode({"url": url, "timeout": timeout})
+        effective_timeout = (
+            request_timeout
+            if request_timeout is not None
+            else max(float(self.request_timeout()), timeout / 1000.0 + 2.0)
+        )
+        return self.request(
+            "GET",
+            f"/group/{quote(group_name, safe='')}/delay?{query}",
+            request_timeout=effective_timeout,
+        )
+
     def get_connections(self) -> dict[str, Any]:
         return self.request("GET", "/connections")
 
