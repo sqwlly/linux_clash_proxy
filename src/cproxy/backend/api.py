@@ -786,6 +786,9 @@ class APIBackend:
                     pass
             raise
 
+    def unfix_group(self, group_name: str) -> None:
+        self.request("DELETE", f"/proxies/{quote(group_name, safe='')}")
+
     def delay_test(self, target_name: str, url: str, timeout: int, *, request_timeout: float | None = None) -> dict[str, Any]:
         query = urlencode({"url": url, "timeout": timeout})
         effective_timeout = (

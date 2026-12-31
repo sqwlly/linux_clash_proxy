@@ -2798,5 +2798,124 @@ def test_cross_airport_profile_switch_does_not_pollute_prefer_and_heals_general_
         assert k not in cleaned_watch["AI-MANUAL"]
 
 
+def test_deep_audit_remediations_iepl_prefer_force_rebaseline_and_unfix(tmp_path, monkeypatch):
+    import shutil
+
+    from cproxy.backend.api import APIBackend
+    from cproxy.services.ai_prefer import record_cproxy_fixed_selection, sync_manual_verge_preferences
+    from cproxy.services.verge import (
+        heal_verge_general_egress,
+        inject_verge_global_script,
+        try_hot_reload_verge_runtime,
+    )
+
+    paths = _paths(tmp_path)
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
+    verge_dir = tmp_path / "verge"
+    (verge_dir / "profiles").mkdir(parents=True, exist_ok=True)
+
+    # 1. force_rebaseline=True 即使在新旧订阅共享同名节点（known in cands）时也不污染 config.yaml
+    config_file(paths).write_text(
+        yaml.safe_dump({"mixed-port": 7897, "verge-mode": True, "ai-manual-prefer": ["JP", "US"]}, allow_unicode=True),
+        encoding="utf-8",
+    )
+    record_cproxy_fixed_selection(paths, "AI-MANUAL", "🇸🇬 Singapore 01")
+
+    class _SharedNodeAPI:
+        def get_groups(self):
+            return {
+                "AI-MANUAL": ProxyGroup(
+                    "AI-MANUAL",
+                    "Fallback",
+                    "🇯🇵 Japan 01",
+                    ["🇸🇬 Singapore 01", "🇯🇵 Japan 01"],
+                    fixed="🇯🇵 Japan 01",
+                ),
+                "🇸🇬 Singapore 01": ProxyGroup("🇸🇬 Singapore 01", "AnyTLS", "-", [], alive=True, delay=90),
+                "🇯🇵 Japan 01": ProxyGroup("🇯🇵 Japan 01", "AnyTLS", "-", [], alive=True, delay=80),
+            }
+
+    assert sync_manual_verge_preferences(paths, _SharedNodeAPI(), verge_dir=verge_dir, force_rebaseline=True) == {}
+    assert yaml.safe_load(config_file(paths).read_text(encoding="utf-8"))["ai-manual-prefer"] == ["JP", "US"]
+
+    # 2. heal_verge_general_egress 自动解除 AUTO-BEST 上残留的 fixed 锁定
+    unfixed: list[str] = []
+
+    class _FixedAutoBestAPI:
+        def get_rules(self):
+            return {"rules": [{"type": "Match", "payload": "", "proxy": "Proxy"}]}
+
+        def get_groups(self):
+            return {
+                "Proxy": ProxyGroup("Proxy", "Selector", "AUTO-BEST", ["AUTO-BEST", "TW-01"]),
+                "AUTO-BEST": ProxyGroup("AUTO-BEST", "URLTest", "TW-01", ["TW-01"], fixed="TW-01"),
+                "TW-01": ProxyGroup("TW-01", "Vless", "-", [], alive=True, delay=60),
+            }
+
+        def unfix_group(self, group_name):
+            unfixed.append(group_name)
+
+        def switch_group(self, group_name, target_name):
+            pass
+
+    assert heal_verge_general_egress(paths, _FixedAutoBestAPI()) is None
+    assert unfixed == ["AUTO-BEST"]
+
+    # 3. try_hot_reload_verge_runtime 中裸地区码 ai-gemini-prefer 不得把未显式钉选的 IEPL 节点排到非专线节点前面
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    config_file(paths).write_text(
+        yaml.safe_dump({"mixed-port": 7897, "verge-mode": True, "ai-gemini-prefer": ["TW", "BR"]}, allow_unicode=True),
+        encoding="utf-8",
+    )
+    inject_verge_global_script(verge_dir, paths=paths)
+    (verge_dir / "clash-verge.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "mixed-port": 7897,
+                "proxies": [
+                    {"name": "🇹🇼台湾 02 | IEPL CM", "type": "vless", "server": "tw.example.com", "port": 443},
+                    {"name": "🇧🇷巴西 01", "type": "vless", "server": "br.example.com", "port": 443},
+                ],
+                "proxy-groups": [{"name": "Proxy", "type": "select", "proxies": ["🇹🇼台湾 02 | IEPL CM", "🇧🇷巴西 01"]}],
+                "rules": ["MATCH,Proxy"],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        APIBackend,
+        "get_groups",
+        lambda self: {
+            "AI-GEMINI": ProxyGroup(
+                "AI-GEMINI",
+                "Fallback",
+                "🇹🇼台湾 02 | IEPL CM",
+                ["🇹🇼台湾 02 | IEPL CM", "🇧🇷巴西 01"],
+                fixed="🇹🇼台湾 02 | IEPL CM",
+            ),
+            "Proxy": ProxyGroup("Proxy", "Selector", "AUTO-BEST", ["AUTO-BEST"]),
+        },
+    )
+    monkeypatch.setattr(APIBackend, "selector_now", lambda self: {"AI-GEMINI": "🇹🇼台湾 02 | IEPL CM"})
+    monkeypatch.setattr(
+        APIBackend,
+        "request",
+        lambda self, method, path, payload=None, **kw: captured.setdefault("payload", payload) or {},
+    )
+    monkeypatch.setattr(APIBackend, "restore_selectors", lambda self, snap: captured.setdefault("restored", snap))
+    monkeypatch.setattr(APIBackend, "delay_test", lambda self, *a, **kw: {"delay": 1})
+
+    assert try_hot_reload_verge_runtime(paths, verge_dir, force=True) is True
+    loaded = yaml.safe_load(captured["payload"]["payload"])
+    gemini_grp = next(g for g in loaded["proxy-groups"] if g["name"] == "AI-GEMINI")
+    assert gemini_grp["proxies"][0] == "🇧🇷巴西 01"
+    assert "AI-GEMINI" not in (captured.get("restored") or {})
+
+
+
 
 

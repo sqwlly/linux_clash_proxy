@@ -217,6 +217,7 @@ def sync_manual_verge_preferences(
     *,
     verge_dir: Path | None = None,
     dry_run: bool = False,
+    force_rebaseline: bool = False,
 ) -> dict[str, list[str]]:
     """检测用户在 Clash Verge GUI 手动点选的 AI 节点（mihomo `fixed` 变化），自动持久化到偏好与 Script.js。
 
@@ -255,7 +256,7 @@ def sync_manual_verge_preferences(
         known = synced_fixed.get(group_name)
         cands = tuple(str(x) for x in (gobj.candidates or ()) if x)
 
-        if known is None or (cands and known not in cands):
+        if force_rebaseline or known is None or (cands and known not in cands):
             baseline = live_fixed or (live_current if live_current and live_current != "-" else "")
             if baseline:
                 synced_fixed[group_name] = baseline

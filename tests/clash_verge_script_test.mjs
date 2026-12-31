@@ -195,4 +195,60 @@ assert.deepEqual([...kuromisDnsCfg.dns["proxy-server-nameserver"]], ["223.5.5.5"
 assert.deepEqual([...kuromisDnsCfg.dns["direct-nameserver"]], ["system", "119.29.29.29"]);
 assert.deepEqual([...kuromisDnsCfg.dns.nameserver], ["https://223.5.5.5/dns-query", "https://120.53.53.53/dns-query"]);
 
+// 8. Defect 1: bare region code prefer must NOT pull unpinned IEPL ahead of non-IEPL; exact pin DOES go first.
+function loadWithGeminiPrefer(preferList) {
+  const patched = scriptSrc.replace(
+    "const AI_GEMINI_PREFER = [];",
+    `const AI_GEMINI_PREFER = ${JSON.stringify(preferList)};`,
+  );
+  const ctx = { console, globalThis: {} };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(`${patched}\n;globalThis.__main = main;`, ctx);
+  return ctx.__main;
+}
+const ieplTestProxies = [
+  { name: "🇹🇼台湾 02 | IEPL CM", type: "vless", server: "tw.example.com", port: 443 },
+  { name: "🇧🇷巴西 01", type: "vless", server: "br.example.com", port: 443 },
+];
+const regionPreferOut = loadWithGeminiPrefer(["TW", "BR"])({ proxies: structuredClone(ieplTestProxies), rules: ["MATCH,Proxy"] });
+assert.equal(regionPreferOut["proxy-groups"].find((g) => g.name === "AI-GEMINI").proxies[0], "🇧🇷巴西 01");
+const exactPinOut = loadWithGeminiPrefer(["🇹🇼台湾 02 | IEPL CM", "TW", "BR"])({
+  proxies: structuredClone(ieplTestProxies),
+  rules: ["MATCH,Proxy"],
+});
+assert.equal(exactPinOut["proxy-groups"].find((g) => g.name === "AI-GEMINI").proxies[0], "🇹🇼台湾 02 | IEPL CM");
+
+// 9. Defect 2 & 3: GEOIP/IP RULE-SET no-resolve, OpenAI/Claude RULE-SET alignment, pure-IP default-nameserver.
+const normOut = main({
+  proxies: structuredClone(baseProxies),
+  dns: {
+    "enhanced-mode": "fake-ip",
+    "default-nameserver": ["https://doh.pub/dns-query", "2402:4e00::"],
+    nameserver: ["https://223.5.5.5/dns-query"],
+  },
+  "rule-providers": {
+    "Custom-Geo": { type: "http", behavior: "ipcidr" },
+    "OpenAI-Site": { type: "http", behavior: "domain" },
+    "OpenAI-IP": { type: "http", behavior: "ipcidr" },
+    Claude: { type: "http", behavior: "classical" },
+  },
+  rules: [
+    "GEOIP,LAN,DIRECT",
+    "RULE-SET,Telegram-IP,Telegram",
+    "RULE-SET,Custom-Geo,Proxy",
+    "RULE-SET,OpenAI-Site,OpenAI",
+    "RULE-SET,OpenAI-IP,OpenAI",
+    "RULE-SET,Claude,Claude",
+    "MATCH,Proxy",
+  ],
+});
+assert.deepEqual([...normOut.dns["default-nameserver"]], ["119.29.29.29", "223.5.5.5"]);
+assert.ok(normOut.rules.includes("GEOIP,LAN,DIRECT,no-resolve"));
+assert.ok(normOut.rules.includes("RULE-SET,Telegram-IP,Telegram,no-resolve"));
+assert.ok(normOut.rules.includes("RULE-SET,Custom-Geo,Proxy,no-resolve"));
+assert.ok(normOut.rules.includes("RULE-SET,OpenAI-Site,AI-MANUAL"));
+assert.ok(normOut.rules.includes("RULE-SET,OpenAI-IP,AI-MANUAL,no-resolve"));
+assert.ok(normOut.rules.includes("RULE-SET,Claude,AI-CLAUDE"));
+
 console.log("clash_verge_script_test.mjs: PASS");

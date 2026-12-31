@@ -658,7 +658,8 @@ def try_hot_reload_verge_runtime(
 
     from ..backend.runtime import _load_ai_claude_order, _load_ai_gemini_order, _load_ai_manual_order
     from .ban import filter_unbanned_nodes, is_node_banned, load_active_bans
-    from .nodelist import apply_prefer_order
+    from .nodelist import apply_prefer_order, normalize_prefer_region_code
+    from .probe import is_static_iepl_node
 
     cfg_local = read_config(paths)
     manual_prefer = _clean_prefer_list(cfg_local.get("ai-manual-prefer")) if isinstance(cfg_local, dict) else []
@@ -682,6 +683,30 @@ def try_hot_reload_verge_runtime(
                 front.append(item)
         return front + [x for x in leaves if x not in seen]
 
+    def _keep_non_iepl_ahead(items: list[str], prefer: list[str]) -> list[str]:
+        pinned = {p for p in prefer if p and normalize_prefer_region_code(p) is None}
+        clean = [x for x in items if x in pinned or not is_static_iepl_node(x, paths)]
+        fragile = [x for x in items if x not in pinned and is_static_iepl_node(x, paths)]
+        return clean + fragile
+
+    def _can_keep_cur_at_head(cur: str | None, leaves: list[str], prefer: list[str]) -> bool:
+        if not cur or cur not in leaves:
+            return False
+        if active_bans and is_node_banned(cur, active_bans):
+            return False
+        pinned = {p for p in prefer if p and normalize_prefer_region_code(p) is None}
+        if is_static_iepl_node(cur, paths) and cur not in pinned:
+            if any(not is_static_iepl_node(x, paths) for x in leaves):
+                return False
+        return True
+
+    prefer_by_group = {
+        "AI-MANUAL": manual_prefer,
+        "AI-GEMINI": gemini_prefer,
+        "AI-CLAUDE": claude_prefer,
+    }
+    leaves_by_group: dict[str, list[str]] = {}
+
     for grp in new_cfg.get("proxy-groups") or []:
         if not isinstance(grp, dict) or not isinstance(grp.get("proxies"), list):
             continue
@@ -697,7 +722,9 @@ def try_hot_reload_verge_runtime(
             leaves = _apply_learned_order(leaves, manual_order)
             if manual_prefer:
                 leaves = apply_prefer_order(leaves, manual_prefer)
-            if cur_manual and cur_manual in leaves and not (active_bans and is_node_banned(cur_manual, active_bans)):
+            leaves = _keep_non_iepl_ahead(leaves, manual_prefer)
+            leaves_by_group["AI-MANUAL"] = list(leaves)
+            if _can_keep_cur_at_head(cur_manual, leaves, manual_prefer):
                 leaves = [cur_manual] + [x for x in leaves if x != cur_manual]
             grp["proxies"] = leaves + (["AI-AUTO"] if has_auto else [])
         elif gname == "AI-GEMINI":
@@ -707,15 +734,12 @@ def try_hot_reload_verge_runtime(
             leaves = _apply_learned_order(leaves, gemini_order)
             if gemini_prefer:
                 leaves = apply_prefer_order(leaves, gemini_prefer)
+            leaves = _keep_non_iepl_ahead(leaves, gemini_prefer)
             clean_leaves = [x for x in leaves if not is_gemini_geo_blocked(x, paths)]
             if clean_leaves and len(clean_leaves) < len(leaves):
                 leaves = clean_leaves + [x for x in leaves if is_gemini_geo_blocked(x, paths)]
-            if (
-                cur_gemini
-                and cur_gemini in leaves
-                and not (active_bans and is_node_banned(cur_gemini, active_bans))
-                and not is_gemini_geo_blocked(cur_gemini, paths)
-            ):
+            leaves_by_group["AI-GEMINI"] = list(leaves)
+            if _can_keep_cur_at_head(cur_gemini, leaves, gemini_prefer) and not is_gemini_geo_blocked(cur_gemini, paths):
                 leaves = [cur_gemini] + [x for x in leaves if x != cur_gemini]
             grp["proxies"] = leaves
         elif gname == "AI-CLAUDE":
@@ -725,15 +749,12 @@ def try_hot_reload_verge_runtime(
             leaves = _apply_learned_order(leaves, claude_order)
             if claude_prefer:
                 leaves = apply_prefer_order(leaves, claude_prefer)
+            leaves = _keep_non_iepl_ahead(leaves, claude_prefer)
             clean_leaves = [x for x in leaves if not is_claude_blocked(x, paths)]
             if clean_leaves and len(clean_leaves) < len(leaves):
                 leaves = clean_leaves + [x for x in leaves if is_claude_blocked(x, paths)]
-            if (
-                cur_claude
-                and cur_claude in leaves
-                and not (active_bans and is_node_banned(cur_claude, active_bans))
-                and not is_claude_blocked(cur_claude, paths)
-            ):
+            leaves_by_group["AI-CLAUDE"] = list(leaves)
+            if _can_keep_cur_at_head(cur_claude, leaves, claude_prefer) and not is_claude_blocked(cur_claude, paths):
                 leaves = [cur_claude] + [x for x in leaves if x != cur_claude]
             grp["proxies"] = leaves
 
@@ -753,6 +774,10 @@ def try_hot_reload_verge_runtime(
             g: t
             for g, t in selectors.items()
             if not (active_bans and g in ("AI-MANUAL", "AI-GEMINI", "AI-CLAUDE") and is_node_banned(str(t), active_bans))
+            and not (
+                g in ("AI-MANUAL", "AI-GEMINI", "AI-CLAUDE")
+                and not _can_keep_cur_at_head(str(t), leaves_by_group.get(g, []), prefer_by_group.get(g, []))
+            )
             and not (g == "AI-GEMINI" and is_gemini_geo_blocked(str(t), paths))
             and not (g == "AI-CLAUDE" and is_claude_blocked(str(t), paths))
         }
@@ -1001,6 +1026,13 @@ def _leaf_fingerprint(groups_map: dict[str, Any]) -> frozenset[str]:
     return frozenset(leaves)
 
 
+def _read_current_profile_uid(profiles_yaml: Path | None) -> str:
+    if profiles_yaml is None or not profiles_yaml.is_file():
+        return ""
+    data = _safe_load_yaml_dict(profiles_yaml)
+    return str(data.get("current") or "").strip()
+
+
 def heal_verge_general_egress(
     paths: AppPaths,
     api: APIBackend,
@@ -1050,6 +1082,17 @@ def heal_verge_general_egress(
                 gdelay_fn(auto_target, _GENERAL_PROBE_URL, 3000)
             except Exception:
                 pass
+
+    auto_grp = groups_map.get(auto_target)
+    if (
+        auto_grp is not None
+        and bool(getattr(auto_grp, "fixed", None))
+        and callable(getattr(api, "unfix_group", None))
+    ):
+        try:
+            api.unfix_group(auto_target)
+        except Exception:
+            pass
 
     cur = str(getattr(mgrp, "current", "") or "")
     if force_auto_best or is_panel_info_node(cur):
@@ -1280,11 +1323,28 @@ class VergeDaemonService:
             last_rebalance_ts = 0.0
             last_keepalive_mount_check_ts = 0.0
             last_prefer_sync_ts = 0.0
-            last_profile_fp: frozenset[str] | None = None
+            last_profile_sig: tuple[str, frozenset[str]] | None = None
             last_verge_yaml_mtime: float | None = None
+            last_profiles_yaml_mtime: float | None = None
             general_fail_counts: dict[str, int] = {}
             verge_source_dir = discover_clash_verge_config().source_dir
             verge_yaml_path = (verge_source_dir / "clash-verge.yaml") if verge_source_dir else None
+            profiles_yaml_path = (verge_source_dir / "profiles.yaml") if verge_source_dir else None
+            current_profile_uid = _read_current_profile_uid(profiles_yaml_path)
+
+            def _refresh_watched_mtimes() -> None:
+                nonlocal last_verge_yaml_mtime, last_profiles_yaml_mtime
+                if verge_yaml_path is not None:
+                    try:
+                        last_verge_yaml_mtime = verge_yaml_path.stat().st_mtime
+                    except OSError:
+                        pass
+                if profiles_yaml_path is not None:
+                    try:
+                        last_profiles_yaml_mtime = profiles_yaml_path.stat().st_mtime
+                    except OSError:
+                        pass
+
             ticks = 0
             api = APIBackend(self.paths)
 
@@ -1316,25 +1376,39 @@ class VergeDaemonService:
                                     keepalive_backoff = 15.0
                                 next_keepalive_attempt_ts = now + external_keepalive_recheck_sec
                     idle_map = sample_connections_activity(self.paths, api, now=now)
-                    if (now - last_prefer_sync_ts) >= 5.0:
-                        last_prefer_sync_ts = now
-                        try:
-                            sync_manual_verge_preferences(self.paths, api, dry_run=dry_run)
-                        except Exception:
-                            pass
                     yaml_changed = False
                     if verge_yaml_path is not None:
                         try:
                             cur_mtime: float | None = verge_yaml_path.stat().st_mtime
                         except OSError:
                             cur_mtime = None
-                        if cur_mtime is not None and last_verge_yaml_mtime is not None and cur_mtime != last_verge_yaml_mtime:
+                        if (
+                            cur_mtime is not None
+                            and last_verge_yaml_mtime is not None
+                            and cur_mtime != last_verge_yaml_mtime
+                        ):
                             yaml_changed = True
                         if cur_mtime is not None:
                             last_verge_yaml_mtime = cur_mtime
+                    profiles_changed = False
+                    if profiles_yaml_path is not None:
+                        try:
+                            cur_p_mtime: float | None = profiles_yaml_path.stat().st_mtime
+                        except OSError:
+                            cur_p_mtime = None
+                        if (
+                            cur_p_mtime is not None
+                            and last_profiles_yaml_mtime is not None
+                            and cur_p_mtime != last_profiles_yaml_mtime
+                        ):
+                            profiles_changed = True
+                            current_profile_uid = _read_current_profile_uid(profiles_yaml_path)
+                        if cur_p_mtime is not None:
+                            last_profiles_yaml_mtime = cur_p_mtime
                     if (
                         yaml_changed
-                        or last_profile_fp is None
+                        or profiles_changed
+                        or last_profile_sig is None
                         or (eff_keepalive and (now - last_keepalive_mount_check_ts) >= 60.0)
                     ):
                         last_keepalive_mount_check_ts = now
@@ -1344,9 +1418,12 @@ class VergeDaemonService:
 
                             gmap = api.get_groups()
                             cur_fp = _leaf_fingerprint(gmap)
-                            profile_switched = bool(cur_fp and last_profile_fp is not None and cur_fp != last_profile_fp)
+                            cur_sig = (current_profile_uid, cur_fp)
+                            profile_switched = bool(
+                                cur_fp and last_profile_sig is not None and cur_sig != last_profile_sig
+                            )
                             if cur_fp:
-                                last_profile_fp = cur_fp
+                                last_profile_sig = cur_sig
                             need_keepalive_mount = "AI-MANUAL" in gmap and (
                                 "AUTO-BEST" not in gmap
                                 or "AI-MANUAL-KEEPALIVE" not in gmap
@@ -1364,7 +1441,13 @@ class VergeDaemonService:
                                     need_rule_heal = False
                             if profile_switched and not dry_run:
                                 try:
-                                    sync_manual_verge_preferences(self.paths, api, dry_run=False)
+                                    sync_manual_verge_preferences(
+                                        self.paths,
+                                        api,
+                                        dry_run=False,
+                                        force_rebaseline=True,
+                                    )
+                                    last_prefer_sync_ts = now
                                 except Exception:
                                     pass
                                 try:
@@ -1373,6 +1456,7 @@ class VergeDaemonService:
                                     pass
                                 if eff_keepalive and (need_keepalive_mount or need_rule_heal):
                                     if try_hot_reload_verge_runtime(self.paths, force=True):
+                                        _refresh_watched_mtimes()
                                         gmap = api.get_groups()
                                         need_keepalive_mount = False
                                         need_rule_heal = False
@@ -1439,7 +1523,14 @@ class VergeDaemonService:
                                     and not has_any_inflight_ai_connection(self.paths, api)
                                 ):
                                     if try_hot_reload_verge_runtime(self.paths, force=(need_ban_evict or need_rule_heal)):
+                                        _refresh_watched_mtimes()
                                         last_synced_bans_sig = bans_sig
+                        except Exception:
+                            pass
+                    if (now - last_prefer_sync_ts) >= 5.0:
+                        last_prefer_sync_ts = now
+                        try:
+                            sync_manual_verge_preferences(self.paths, api, dry_run=dry_run)
                         except Exception:
                             pass
 

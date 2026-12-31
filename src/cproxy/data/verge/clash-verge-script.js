@@ -32,6 +32,8 @@ const IPV6_LITERAL_DNS_RE =
   /^(?:(?:udp|tcp|tls|quic):\/\/)?\[?[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:]+\]?(?::\d+)?(?:\/.*)?$/;
 const TRUSTED_DOMESTIC_DNS_RE =
   /(?:^|\/\/|@)(?:system|223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|119\.28\.28\.28|120\.53\.53\.53|114\.114\.114\.114|114\.114\.115\.115|180\.76\.76\.76|1\.12\.12\.12|180\.184\.1\.1|180\.184\.2\.2|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?:[:/#?]|$)|(?:^|\.|\/\/)(?:alidns\.com|doh\.pub|dnspod\.cn|360\.cn)(?:[:/#?]|$)/i;
+const TRUSTED_DOMESTIC_IP_DNS_RE =
+  /^(?:(?:udp|tcp):\/\/)?(?:system|223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|119\.28\.28\.28|120\.53\.53\.53|114\.114\.114\.114|114\.114\.115\.115|180\.76\.76\.76|1\.12\.12\.12|180\.184\.1\.1|180\.184\.2\.2|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?::\d+)?$/i;
 
 function sanitizeDomesticDnsList(list, fallbackList) {
   if (!Array.isArray(list) || list.length === 0) return [...fallbackList];
@@ -44,6 +46,21 @@ function sanitizeDomesticDnsList(list, fallbackList) {
         !FOREIGN_DNS_RE.test(item) &&
         !IPV6_LITERAL_DNS_RE.test(item) &&
         TRUSTED_DOMESTIC_DNS_RE.test(item)
+    );
+  return filtered.length > 0 ? filtered : [...fallbackList];
+}
+
+function sanitizeDefaultDnsList(list, fallbackList) {
+  if (!Array.isArray(list) || list.length === 0) return [...fallbackList];
+  const filtered = list
+    .map(item => String(item || "").trim())
+    .filter(
+      item =>
+        item &&
+        !SELF_LOOP_DNS_RE.test(item) &&
+        !FOREIGN_DNS_RE.test(item) &&
+        !IPV6_LITERAL_DNS_RE.test(item) &&
+        TRUSTED_DOMESTIC_IP_DNS_RE.test(item)
     );
   return filtered.length > 0 ? filtered : [...fallbackList];
 }
@@ -136,13 +153,18 @@ function isStreamFragileProxy(proxy, nameFallback = "") {
   return flow === "xtls-rprx-vision" && network !== "ws" && network !== "grpc";
 }
 
-function preferNonIeplNodes(names, proxyMap) {
+function preferNonIeplNodes(names, proxyMap, prefer = []) {
+  const pinned = new Set(
+    (Array.isArray(prefer) ? prefer : [])
+      .map(item => String(item || "").trim())
+      .filter(token => token && normalizePreferRegionCode(token) === null)
+  );
   const clean = [];
   const fragile = [];
   for (const name of names) {
     if (!name) continue;
     const proxy = proxyMap ? proxyMap.get(name) : null;
-    if (isStreamFragileProxy(proxy, name)) {
+    if (!pinned.has(name) && isStreamFragileProxy(proxy, name)) {
       fragile.push(name);
     } else {
       clean.push(name);
@@ -313,13 +335,29 @@ function isAiConflictRule(rule) {
   ].includes(target);
 }
 
-function normalizeIpCidrRule(rule) {
+function normalizeSubscriptionRule(rule, ipRuleProviders = new Set()) {
   if (typeof rule !== "string") return rule;
   const parts = rule.split(",").map(s => s.trim());
-  if (parts.length === 3 && (parts[0].toUpperCase() === "IP-CIDR" || parts[0].toUpperCase() === "IP-CIDR6")) {
-    return `${parts[0]},${parts[1]},${parts[2]},no-resolve`;
+  if (parts.length < 3) return rule;
+  const rtype = parts[0].toUpperCase();
+  const payloadLower = parts[1].toLowerCase();
+  if (rtype === "RULE-SET") {
+    if (["openai", "openai-site", "openai-ip"].includes(payloadLower)) {
+      parts[2] = "AI-MANUAL";
+    } else if (["claude", "claude-site", "claude-ip", "anthropic", "anthropic-site"].includes(payloadLower)) {
+      parts[2] = "AI-CLAUDE";
+    }
   }
-  return rule;
+  if (
+    parts.length === 3 &&
+    (rtype === "IP-CIDR" ||
+      rtype === "IP-CIDR6" ||
+      rtype === "GEOIP" ||
+      (rtype === "RULE-SET" && (ipRuleProviders.has(payloadLower) || /(?:^|[-_])ip$/i.test(parts[1]))))
+  ) {
+    parts.push("no-resolve");
+  }
+  return parts.join(",");
 }
 
 function main(config) {
@@ -374,15 +412,10 @@ function main(config) {
     }
     config.dns["fake-ip-filter"] = curFilter;
     config.dns.ipv6 = false;
-    const hasDomainDoh =
-      Array.isArray(config.dns.nameserver) &&
-      config.dns.nameserver.some(ns => /^(?:https?|tls):\/\/[a-z]/i.test(String(ns || "").trim()));
-    if (config.dns["default-nameserver"] !== undefined || hasDomainDoh) {
-      config.dns["default-nameserver"] = sanitizeDomesticDnsList(
-        config.dns["default-nameserver"],
-        ["119.29.29.29", "223.5.5.5"]
-      );
-    }
+    config.dns["default-nameserver"] = sanitizeDefaultDnsList(
+      config.dns["default-nameserver"],
+      ["119.29.29.29", "223.5.5.5"]
+    );
     config.dns["proxy-server-nameserver"] = sanitizeDomesticDnsList(
       config.dns["proxy-server-nameserver"],
       ["223.5.5.5", "119.29.29.29"]
@@ -487,7 +520,7 @@ function main(config) {
     geminiLeaves = [...allValidNodes];
   }
   const geminiProxies = deprioritizeHighMultiplier(
-    applyPreferOrder(geminiLeaves, AI_GEMINI_PREFER),
+    preferNonIeplNodes(applyPreferOrder(geminiLeaves, AI_GEMINI_PREFER), proxyMap, AI_GEMINI_PREFER),
     DEFAULT_MAX_AI_MULTIPLIER,
     AI_GEMINI_PREFER
   );
@@ -503,7 +536,11 @@ function main(config) {
     claudeLeaves = [...allValidNodes];
   }
   const claudeProxies = deprioritizeHighMultiplier(
-    applyPreferOrder(preferNonIeplNodes(claudeLeaves, proxyMap), AI_CLAUDE_PREFER),
+    preferNonIeplNodes(
+      applyPreferOrder(preferNonIeplNodes(claudeLeaves, proxyMap), AI_CLAUDE_PREFER),
+      proxyMap,
+      AI_CLAUDE_PREFER
+    ),
     DEFAULT_MAX_AI_MULTIPLIER,
     AI_CLAUDE_PREFER
   );
@@ -530,7 +567,11 @@ function main(config) {
     manualLeaves = [...allValidNodes];
   }
   manualLeaves = deprioritizeHighMultiplier(
-    applyPreferOrder(preferNonIeplNodes(manualLeaves, proxyMap), AI_MANUAL_PREFER),
+    preferNonIeplNodes(
+      applyPreferOrder(preferNonIeplNodes(manualLeaves, proxyMap), AI_MANUAL_PREFER),
+      proxyMap,
+      AI_MANUAL_PREFER
+    ),
     DEFAULT_MAX_AI_MULTIPLIER,
     AI_MANUAL_PREFER
   );
@@ -856,11 +897,22 @@ function main(config) {
 
   const frontRules = [...aiRules, ...gameDirectRules];
   const frontSet = new Set(frontRules);
+  const ipRuleProviders = new Set();
+  const rawRuleProviders = config["rule-providers"];
+  if (rawRuleProviders && typeof rawRuleProviders === "object" && !Array.isArray(rawRuleProviders)) {
+    for (const [rpName, rpCfg] of Object.entries(rawRuleProviders)) {
+      const behavior =
+        rpCfg && typeof rpCfg === "object" ? String(rpCfg.behavior || "").trim().toLowerCase() : "";
+      if (behavior === "ipcidr" || /(?:^|[-_])ip$/i.test(rpName)) {
+        ipRuleProviders.add(rpName.toLowerCase());
+      }
+    }
+  }
   const rawRules = Array.isArray(config.rules) ? config.rules : [];
   const hadBareGeoipCn = rawRules.some(r => typeof r === "string" && r.trim() === "GEOIP,CN,DIRECT");
   const hadMainlandGeosite = rawRules.some(isMainlandGeositeRule);
   const cleanRules = rawRules
-    .map(normalizeIpCidrRule)
+    .map(r => normalizeSubscriptionRule(r, ipRuleProviders))
     .filter(
       r =>
         !frontSet.has(r) &&
