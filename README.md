@@ -99,6 +99,7 @@ cproxy ai-status
 | | `cproxy traffic` | 查看按节点、规则、域名或进程统计的流量报表 |
 
 > 运行 `cproxy --help` 或 `cproxy <命令> --help` 查看完整参数；支持通过 `--json` 输出结构化 JSON，或通过 `--raw` 输出脚本友好的纯文本。
+> 可选依赖：`pip install ".[keepalive,tui]"`（默认安装脚本已自动包含；纯 CLI 仅需 `PyYAML>=6`）。内置 `ChinaMax.yml` 规则注入为 `RULE-SET,ChinaMax,DIRECT,no-resolve`，避免海外域名触发本地 DNS 泄漏。
 
 ---
 

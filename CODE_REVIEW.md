@@ -1,10 +1,16 @@
 # cproxy Code Review 记录
 
-更新日期：2026-11-29
+更新日期：2027-01-02
 
 ## 结论
 
 当前仓库已完全收敛到 Python 3.11+ `cproxy` CLI / Textual TUI（legacy `proxy.sh` 工作流已于 2026-10-17 退役并移除），并在 2026-11-29 完成第二轮全栈深度审计与全部整改（发布准备 `v1.2.0`）：
+
+### 2027-01 全栈审计整改
+
+- **路由/DNS/Verge 一致性**：`RULE-SET,ChinaMax,DIRECT,no-resolve` 与移除 `DOMAIN-KEYWORD,stripe`；修复 `_is_ai_conflict_rule`、`prefer` 非 IEPL 排序、浏览器排除、`block-google-clearcut`、Fake-IP `nameserver-policy` 清理与 `clash-verge-script.js` OpenAI hosts / `CUSTOM_RULES` / `MAX_AI_MULTIPLIER` / `ENABLE_GAME_DIRECT_RULES` 对齐；`verge.py` 保护局部 `option.script` 并持久化 `verge-dir`；`why.py` 补齐 `FINAL`、`GEOIP,LAN`/`CN`、行缓存解析与 `H2-KEEPALIVE` 出口链回溯。
+- **安全与并发**：`security.py` 补齐 CGNAT / 非规范 IPv4 / CORS / 未认证 `allow-lan` / 权限校验；`refresh.py` provider 净化与失败回滚；`h2_keepalive.py` 空闲超时、写锁串行 `drain()`、统计回滚与证书热重载；`ai_watch.py` 消除 AB-BA 死锁。
+- **模块拆分、TUI/CLI 与打包**：拆出 `cli_tables.py`、`cli_render_status.py`、`ai_watch_logs.py`、`ai_watch_conn.py`、`h2_ws.py`、`h2_bridge.py`、`verge_script.py`；TUI 补齐 `AI-CLAUDE` 与 `AUTO-BEST`；13 条 CLI 命令补齐 `--json`；`pyproject.toml` 拆出 `[keepalive]` / `[all]` extra；统一 LF 与归档 `docs/enterprise-tui/source-research-report.md`。
 
 ### 2026-11-29 全栈审计整改
 

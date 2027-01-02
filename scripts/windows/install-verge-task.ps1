@@ -18,6 +18,7 @@ param(
     [string]$VergeDir = "",
     [switch]$SkipPipInstall,
     [switch]$NoTui,
+    [switch]$NoKeepalive,
     [switch]$Uninstall
 )
 
@@ -114,11 +115,14 @@ if (Test-Path $PythonwCandidate) {
     }
 }
 
-# 2. 自动安装 cproxy 包（默认包含 [tui] 与 Linux install.sh 对齐，可用 -NoTui 跳过）
+# 2. 自动安装 cproxy 包（默认包含 [keepalive,tui] 与 Linux install.sh 对齐，可用 -NoKeepalive / -NoTui 跳过）
 if (-not $SkipPipInstall -and (Test-Path (Join-Path $RepoRoot "pyproject.toml"))) {
-    $InstallSpec = if ($NoTui) { $RepoRoot } else { "${RepoRoot}[tui]" }
+    $Extras = @()
+    if (-not $NoKeepalive) { $Extras += "keepalive" }
+    if (-not $NoTui) { $Extras += "tui" }
+    $InstallSpec = if ($Extras.Count -gt 0) { "${RepoRoot}[$($Extras -join ',')]" } else { $RepoRoot }
     Write-Host "==> [1/4] 正在安装 cproxy Python 包 ($InstallSpec)..." -ForegroundColor Cyan
-    & $PythonExe -m pip install --upgrade $InstallSpec
+    & $PythonExe -m pip install --upgrade --upgrade-strategy only-if-needed $InstallSpec
     Assert-NativeSuccess "cproxy 安装"
 } else {
     Write-Host "==> [1/4] 跳过 pip 安装，使用现有 cproxy 环境..." -ForegroundColor Cyan
@@ -147,23 +151,31 @@ try {
 Write-Host "==> [3/4] 正在注册后台常驻守护进程 ($TaskName)..." -ForegroundColor Cyan
 Stop-ExistingVergeDaemon
 $DaemonExe = Join-Path $PythonDir "cproxy-daemon.exe"
-try {
-    # 对比哈希确保 Python 升级后不会遗留旧 DLL 绑定的失效副本
-    $NeedCopy = -not (Test-Path $DaemonExe)
-    if (-not $NeedCopy) {
-        $SrcHash = (Get-FileHash -Algorithm SHA256 -Path $PythonwExe).Hash
-        $DstHash = (Get-FileHash -Algorithm SHA256 -Path $DaemonExe).Hash
-        $NeedCopy = ($SrcHash -ne $DstHash)
+$PythonwInSameDir = ($HasPythonw -and ((Split-Path -Parent $PythonwExe) -ieq $PythonDir))
+if ($PythonwInSameDir) {
+    try {
+        # 对比哈希确保 Python 升级后不会遗留旧 DLL 绑定的失效副本
+        $NeedCopy = -not (Test-Path $DaemonExe)
+        if (-not $NeedCopy) {
+            $SrcHash = (Get-FileHash -Algorithm SHA256 -Path $PythonwExe).Hash
+            $DstHash = (Get-FileHash -Algorithm SHA256 -Path $DaemonExe).Hash
+            $NeedCopy = ($SrcHash -ne $DstHash)
+        }
+        if ($NeedCopy) {
+            Copy-Item -Path $PythonwExe -Destination $DaemonExe -Force -ErrorAction Stop
+        }
+    } catch [System.UnauthorizedAccessException] {
+        Write-Warning "无权写入 $PythonDir，将直接使用 $PythonwExe 运行后台守护进程。"
+        $DaemonExe = $PythonwExe
+    } catch {
+        Write-Warning "无法创建守护进程副本 $DaemonExe（$($_.Exception.Message)），将直接使用 $PythonwExe。"
+        $DaemonExe = $PythonwExe
     }
-    if ($NeedCopy) {
-        Copy-Item -Path $PythonwExe -Destination $DaemonExe -Force -ErrorAction Stop
+} else {
+    $DaemonExe = $PythonwExe
+    if ($HasPythonw) {
+        Write-Warning "pythonw.exe ($PythonwExe) 与当前 Python ($PythonDir) 不在同一目录，跳过复制 cproxy-daemon.exe。"
     }
-} catch [System.UnauthorizedAccessException] {
-    Write-Warning "无权写入 $PythonDir，将直接使用 $PythonwExe 运行后台守护进程。"
-    $DaemonExe = $PythonwExe
-} catch {
-    Write-Warning "无法创建守护进程副本 $DaemonExe（$($_.Exception.Message)），将直接使用 $PythonwExe。"
-    $DaemonExe = $PythonwExe
 }
 
 $RegisteredTaskOk = $false
@@ -219,11 +231,10 @@ for ($Attempt = 0; $Attempt -lt 15; $Attempt++) {
     }
     Start-Sleep -Seconds 2
 }
-if (-not $StatusReady) {
-    throw "Verge 状态核验在 30 秒内未通过"
-}
 & $PythonExe -m cproxy.cli verge status
-Assert-NativeSuccess "Verge 状态展示"
+if (-not $StatusReady) {
+    Write-Host "提示：30 秒内 Verge 状态尚未完全就绪，请在 Clash Verge 中点一次「订阅 -> 刷新」，然后运行 'cproxy verge status' 复核。" -ForegroundColor Yellow
+}
 
 Write-Host ""
 Write-Host "==============================================================" -ForegroundColor Green

@@ -10,6 +10,19 @@ const GEMINI_TEST_URL = "https://www.gstatic.com/generate_204";
 const KEEPALIVE_TEST_URL = "http://cp.cloudflare.com/generate_204";
 const DEFAULT_KEEPALIVE_PORT = 7895;
 const DEFAULT_MAX_AI_MULTIPLIER = 3.0;
+const MAX_AI_MULTIPLIER = DEFAULT_MAX_AI_MULTIPLIER;
+const CUSTOM_RULES = [];
+const ENABLE_GAME_DIRECT_RULES = false;
+const BLOCK_GOOGLE_CLEARCUT = true;
+const ENABLE_OPENAI_HOSTS_FIX = true;
+const OPENAI_CLOUDFLARE_ANYCAST_IP = "172.64.155.209";
+const OPENAI_DIRECT_HOSTS = {
+  "chatgpt.com": OPENAI_CLOUDFLARE_ANYCAST_IP,
+  "*.chatgpt.com": OPENAI_CLOUDFLARE_ANYCAST_IP,
+  "+.chatgpt.com": OPENAI_CLOUDFLARE_ANYCAST_IP,
+  "api.openai.com": OPENAI_CLOUDFLARE_ANYCAST_IP,
+  "auth.openai.com": OPENAI_CLOUDFLARE_ANYCAST_IP,
+};
 const STAGGERED_AUTO_INTERVALS = [181, 191, 193, 197, 199, 211, 223, 227];
 const AUTO_BEST_GROUP = "AUTO-BEST";
 const MAX_SUB_AUTO_INTERVAL = 300;
@@ -31,22 +44,27 @@ const SELF_LOOP_DNS_RE =
 const IPV6_LITERAL_DNS_RE =
   /^(?:(?:udp|tcp|tls|quic):\/\/)?\[?[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:]+\]?(?::\d+)?(?:\/.*)?$/;
 const TRUSTED_DOMESTIC_DNS_RE =
-  /(?:^|\/\/|@)(?:system|223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|119\.28\.28\.28|120\.53\.53\.53|114\.114\.114\.114|114\.114\.115\.115|180\.76\.76\.76|1\.12\.12\.12|180\.184\.1\.1|180\.184\.2\.2|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?:[:/#?]|$)|(?:^|\.|\/\/)(?:alidns\.com|doh\.pub|dnspod\.cn|360\.cn)(?:[:/#?]|$)/i;
+  /^(?:(?:udp|tcp|tls|quic|https|h3):\/\/)?(?:system|223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|119\.28\.28\.28|120\.53\.53\.53|114\.114\.114\.114|114\.114\.115\.115|180\.76\.76\.76|1\.12\.12\.12|180\.184\.1\.1|180\.184\.2\.2|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|(?:[a-z0-9-]+\.)*(?:alidns\.com|doh\.pub|dnspod\.cn|360\.cn))(?::\d+)?(?:\/[^#]*)?$/i;
 const TRUSTED_DOMESTIC_IP_DNS_RE =
   /^(?:(?:udp|tcp):\/\/)?(?:system|223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|119\.28\.28\.28|120\.53\.53\.53|114\.114\.114\.114|114\.114\.115\.115|180\.76\.76\.76|1\.12\.12\.12|180\.184\.1\.1|180\.184\.2\.2|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?::\d+)?$/i;
+
+function isTrustedDomesticDnsEntry(entry) {
+  const item = String(entry || "").trim();
+  return Boolean(
+    item &&
+      !item.includes("#") &&
+      !SELF_LOOP_DNS_RE.test(item) &&
+      !FOREIGN_DNS_RE.test(item) &&
+      !IPV6_LITERAL_DNS_RE.test(item) &&
+      TRUSTED_DOMESTIC_DNS_RE.test(item)
+  );
+}
 
 function sanitizeDomesticDnsList(list, fallbackList) {
   if (!Array.isArray(list) || list.length === 0) return [...fallbackList];
   const filtered = list
     .map(item => String(item || "").trim())
-    .filter(
-      item =>
-        item &&
-        !SELF_LOOP_DNS_RE.test(item) &&
-        !FOREIGN_DNS_RE.test(item) &&
-        !IPV6_LITERAL_DNS_RE.test(item) &&
-        TRUSTED_DOMESTIC_DNS_RE.test(item)
-    );
+    .filter(isTrustedDomesticDnsEntry);
   return filtered.length > 0 ? filtered : [...fallbackList];
 }
 
@@ -117,6 +135,7 @@ function isLocalLoopbackProxy(proxy) {
 
 function matchRegion(name) {
   const text = String(name || "");
+  if (isPanelInfoNode(text)) return "OTHER";
   for (const [code, ...regexes] of REGION_PATTERNS) {
     for (const regex of regexes) {
       if (regex.test(text)) return code;
@@ -206,7 +225,7 @@ function applyPreferOrder(names, prefer) {
     .map(item => item.name);
 }
 
-function deprioritizeHighMultiplier(names, maxMult = DEFAULT_MAX_AI_MULTIPLIER, prefer = []) {
+function deprioritizeHighMultiplier(names, maxMult = MAX_AI_MULTIPLIER, prefer = []) {
   if (maxMult <= 0) return [...names];
   const pinned = new Set(
     (Array.isArray(prefer) ? prefer : [])
@@ -374,43 +393,61 @@ function main(config) {
     return config;
   }
 
-  // 1. 消歧重名节点、放宽 anytls 空闲会话超时 & 优选 443 WS CDN 子域
+  // 1. 消歧重名节点、放宽 anytls 空闲会话超时、优选 443 WS CDN 子域 & 注入 OpenAI Cloudflare hosts 修复
   dedupeProxyNames(config);
   tuneAnytlsProxies(config.proxies);
   optimizeWsCdnServers(config.proxies);
+  if (ENABLE_OPENAI_HOSTS_FIX) {
+    const hosts = config.hosts && typeof config.hosts === "object" && !Array.isArray(config.hosts) ? config.hosts : {};
+    for (const [domain, ip] of Object.entries(OPENAI_DIRECT_HOSTS)) {
+      if (!(domain in hosts)) hosts[domain] = ip;
+    }
+    config.hosts = hosts;
+    if (config.dns && typeof config.dns === "object") {
+      if (!("use-hosts" in config.dns)) config.dns["use-hosts"] = true;
+    }
+    for (const proxy of config.proxies || []) {
+      if (proxy && typeof proxy === "object" && String(proxy.type || "").trim().toLowerCase() === "vless") {
+        if (!("ip-version" in proxy)) proxy["ip-version"] = "ipv4";
+      }
+    }
+  }
 
-  // 2. 清理易卡死 mihomo 的 geosite fallback-filter、补齐游戏/加速器 fake-ip-filter & 注入长连接保活设置
+  // 2. 清理易卡死 mihomo 的 geosite fallback-filter、按需补齐游戏/加速器 fake-ip-filter & 注入长连接保活设置
   if (config.dns && config.dns["fallback-filter"]) {
     delete config.dns["fallback-filter"].geosite;
   }
   if (config.dns && typeof config.dns === "object") {
-    const extraFakeIpFilter = [
-      "+.leigod.com",
-      "+.leigodtech.com",
-      "+.nn.com",
-      "+.playbattlegrounds.com",
-      "+.playbattlegrounds.com.cn",
-      "+.krafton.com",
-      "+.krafton.io",
-      "+.pubg.com",
-      "+.battleye.com",
-      "+.eac-cdn.com",
-      "+.easyanticheat.net",
-      "+.steamserver.net",
-      "+.kookapp.cn",
-      "+.kaiheila.cn",
-      "stun.*.*",
-      "stun.*.*.*",
-    ];
-    const curFilter = Array.isArray(config.dns["fake-ip-filter"]) ? [...config.dns["fake-ip-filter"]] : [];
-    const filterSet = new Set(curFilter);
-    for (const item of extraFakeIpFilter) {
-      if (!filterSet.has(item)) {
-        curFilter.push(item);
-        filterSet.add(item);
+    const filterMode = String(config.dns["fake-ip-filter-mode"] || "").trim().toLowerCase();
+    if (ENABLE_GAME_DIRECT_RULES && filterMode !== "whitelist") {
+      const extraFakeIpFilter = [
+        "+.leigod.com",
+        "+.leigodtech.com",
+        "+.nn.com",
+        "+.playbattlegrounds.com",
+        "+.playbattlegrounds.com.cn",
+        "+.krafton.com",
+        "+.krafton.io",
+        "+.pubg.com",
+        "+.battleye.com",
+        "+.eac-cdn.com",
+        "+.easyanticheat.net",
+        "+.steamserver.net",
+        "+.kookapp.cn",
+        "+.kaiheila.cn",
+        "stun.*.*",
+        "stun.*.*.*",
+      ];
+      const curFilter = Array.isArray(config.dns["fake-ip-filter"]) ? [...config.dns["fake-ip-filter"]] : [];
+      const filterSet = new Set(curFilter);
+      for (const item of extraFakeIpFilter) {
+        if (!filterSet.has(item)) {
+          curFilter.push(item);
+          filterSet.add(item);
+        }
       }
+      config.dns["fake-ip-filter"] = curFilter;
     }
-    config.dns["fake-ip-filter"] = curFilter;
     config.dns.ipv6 = false;
     config.dns["default-nameserver"] = sanitizeDefaultDnsList(
       config.dns["default-nameserver"],
@@ -423,13 +460,7 @@ function main(config) {
     if (Array.isArray(config.dns["direct-nameserver"])) {
       const cleanedDirect = config.dns["direct-nameserver"]
         .map(item => String(item || "").trim())
-        .filter(
-          item =>
-            item &&
-            !SELF_LOOP_DNS_RE.test(item) &&
-            !FOREIGN_DNS_RE.test(item) &&
-            !IPV6_LITERAL_DNS_RE.test(item)
-        );
+        .filter(isTrustedDomesticDnsEntry);
       if (cleanedDirect.length > 0) {
         config.dns["direct-nameserver"] = cleanedDirect;
       } else {
@@ -444,6 +475,22 @@ function main(config) {
         config.dns.nameserver,
         ["https://223.5.5.5/dns-query", "https://120.53.53.53/dns-query"]
       );
+      const nsPolicy = config.dns["nameserver-policy"];
+      if (nsPolicy && typeof nsPolicy === "object" && !Array.isArray(nsPolicy)) {
+        const cleanedPolicy = {};
+        for (const [k, v] of Object.entries(nsPolicy)) {
+          const vals = Array.isArray(v) ? v : [v];
+          const kept = vals.map(item => String(item || "").trim()).filter(isTrustedDomesticDnsEntry);
+          if (kept.length > 0) {
+            cleanedPolicy[k] = Array.isArray(v) ? kept : kept[0];
+          }
+        }
+        if (Object.keys(cleanedPolicy).length > 0) {
+          config.dns["nameserver-policy"] = cleanedPolicy;
+        } else {
+          delete config.dns["nameserver-policy"];
+        }
+      }
       delete config.dns.fallback;
       delete config.dns["fallback-filter"];
       config.dns["respect-rules"] = false;
@@ -521,7 +568,7 @@ function main(config) {
   }
   const geminiProxies = deprioritizeHighMultiplier(
     preferNonIeplNodes(applyPreferOrder(geminiLeaves, AI_GEMINI_PREFER), proxyMap, AI_GEMINI_PREFER),
-    DEFAULT_MAX_AI_MULTIPLIER,
+    MAX_AI_MULTIPLIER,
     AI_GEMINI_PREFER
   );
 
@@ -541,12 +588,20 @@ function main(config) {
       proxyMap,
       AI_CLAUDE_PREFER
     ),
-    DEFAULT_MAX_AI_MULTIPLIER,
+    MAX_AI_MULTIPLIER,
     AI_CLAUDE_PREFER
   );
 
-  let usProxies = deprioritizeHighMultiplier(buckets.get("US") || []);
-  let sgProxies = deprioritizeHighMultiplier(buckets.get("SG") || []);
+  let usProxies = deprioritizeHighMultiplier(
+    preferNonIeplNodes(applyPreferOrder(buckets.get("US") || [], AI_MANUAL_PREFER), proxyMap, AI_MANUAL_PREFER),
+    MAX_AI_MULTIPLIER,
+    AI_MANUAL_PREFER
+  );
+  let sgProxies = deprioritizeHighMultiplier(
+    preferNonIeplNodes(applyPreferOrder(buckets.get("SG") || [], AI_MANUAL_PREFER), proxyMap, AI_MANUAL_PREFER),
+    MAX_AI_MULTIPLIER,
+    AI_MANUAL_PREFER
+  );
   const fallbackPool = usProxies.length
     ? usProxies
     : sgProxies.length
@@ -572,7 +627,7 @@ function main(config) {
       proxyMap,
       AI_MANUAL_PREFER
     ),
-    DEFAULT_MAX_AI_MULTIPLIER,
+    MAX_AI_MULTIPLIER,
     AI_MANUAL_PREFER
   );
   const manualCandidates = [...manualLeaves, "AI-AUTO"];
@@ -591,7 +646,7 @@ function main(config) {
     .filter(p => p && p.name && !isLocalLoopbackProxy(p))
     .map(p => String(p.name))
     .filter(n => n && !isPanelInfoNode(n));
-  const autoBestNormal = autoBestAllValid.filter(n => parseMultiplier(n) < DEFAULT_MAX_AI_MULTIPLIER);
+  const autoBestNormal = autoBestAllValid.filter(n => parseMultiplier(n) < MAX_AI_MULTIPLIER);
   const autoBestLeaves = autoBestNormal.length > 0 ? autoBestNormal : autoBestAllValid;
 
   const aiGroups = [
@@ -725,12 +780,14 @@ function main(config) {
   config["proxy-groups"] = [...aiGroups, ...filteredGroups];
 
   // 6. 置顶注入 AI 与大流量下载直连规则，剔除订阅冲突规则
+  const browserExclusions =
+    "(OR,((PROCESS-NAME,chrome),(PROCESS-NAME,chrome.exe),(PROCESS-NAME,google-chrome),(PROCESS-NAME,chromium),(PROCESS-NAME,msedge.exe),(PROCESS-NAME,firefox),(PROCESS-NAME,firefox.exe),(PROCESS-NAME,brave),(PROCESS-NAME,brave.exe)))";
   const geminiKeepaliveRule =
     "AND,((OR,((DOMAIN,daily-cloudcode-pa.googleapis.com),(DOMAIN,aicode.googleapis.com))),(NETWORK,TCP),(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN)))),AI-GEMINI-KEEPALIVE";
   const codexKeepaliveRule =
-    "AND,((OR,((DOMAIN,chatgpt.com),(DOMAIN,ws.chatgpt.com),(DOMAIN,api.openai.com))),(NETWORK,TCP),(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN))),(NOT,((OR,((PROCESS-NAME,chrome.exe),(PROCESS-NAME,msedge.exe),(PROCESS-NAME,firefox.exe),(PROCESS-NAME,brave.exe)))))),AI-MANUAL-KEEPALIVE";
+    `AND,((OR,((DOMAIN,chatgpt.com),(DOMAIN,ws.chatgpt.com),(DOMAIN,api.openai.com))),(NETWORK,TCP),(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN))),(NOT,(${browserExclusions}))),AI-MANUAL-KEEPALIVE`;
   const claudeKeepaliveRule =
-    "AND,((DOMAIN,api.anthropic.com),(NETWORK,TCP),(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN))),(NOT,((OR,((PROCESS-NAME,chrome.exe),(PROCESS-NAME,msedge.exe),(PROCESS-NAME,firefox.exe),(PROCESS-NAME,brave.exe)))))),AI-CLAUDE-KEEPALIVE";
+    `AND,((DOMAIN,api.anthropic.com),(NETWORK,TCP),(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN))),(NOT,(${browserExclusions}))),AI-CLAUDE-KEEPALIVE`;
 
   const bulkDownloadDirect = [
     "DOMAIN-SUFFIX,pytorch.org,DIRECT",
@@ -756,7 +813,7 @@ function main(config) {
 
   const aiRules = [
     "DOMAIN-SUFFIX,google.com,AI-GEMINI",
-    "DOMAIN,play.googleapis.com,REJECT",
+    ...(BLOCK_GOOGLE_CLEARCUT ? ["DOMAIN,play.googleapis.com,REJECT"] : []),
     geminiKeepaliveRule,
     "DOMAIN-SUFFIX,googleapis.com,AI-GEMINI",
     "DOMAIN-SUFFIX,googleusercontent.com,AI-GEMINI",
@@ -895,7 +952,11 @@ function main(config) {
     );
   };
 
-  const frontRules = [...aiRules, ...gameDirectRules];
+  const frontRules = [
+    ...(Array.isArray(CUSTOM_RULES) ? CUSTOM_RULES : []),
+    ...aiRules,
+    ...(ENABLE_GAME_DIRECT_RULES ? gameDirectRules : []),
+  ];
   const frontSet = new Set(frontRules);
   const ipRuleProviders = new Set();
   const rawRuleProviders = config["rule-providers"];
@@ -909,7 +970,9 @@ function main(config) {
     }
   }
   const rawRules = Array.isArray(config.rules) ? config.rules : [];
-  const hadBareGeoipCn = rawRules.some(r => typeof r === "string" && r.trim() === "GEOIP,CN,DIRECT");
+  const isGeoipCnRule = rule =>
+    typeof rule === "string" && /^GEOIP,\s*cn,\s*DIRECT(?:\s*,\s*no-resolve)?$/i.test(rule.trim());
+  const hadGeoipCn = rawRules.some(isGeoipCnRule);
   const hadMainlandGeosite = rawRules.some(isMainlandGeositeRule);
   const cleanRules = rawRules
     .map(r => normalizeSubscriptionRule(r, ipRuleProviders))
@@ -917,18 +980,17 @@ function main(config) {
       r =>
         !frontSet.has(r) &&
         !staleRules.has(r) &&
-        r !== mainlandDirect &&
+        !isGeoipCnRule(r) &&
         !isMainlandGeositeRule(r) &&
         !isLegacyKeepaliveRule(r) &&
         !isAiConflictRule(r)
     );
-  const hadNoResolveGeoipCn = rawRules.some(r => typeof r === "string" && r.trim() === mainlandDirect);
 
   const matchIdx = cleanRules.findIndex(
     r => typeof r === "string" && /^(?:MATCH|FINAL),/i.test(r.trim())
   );
   const tailMainland =
-    hadBareGeoipCn || hadNoResolveGeoipCn || hadMainlandGeosite || matchIdx >= 0
+    hadGeoipCn || hadMainlandGeosite || matchIdx >= 0
       ? [mainlandGeosite, mainlandDirect]
       : [];
   if (matchIdx === -1) {

@@ -355,6 +355,9 @@ def test_dashboard_handles_null_connections_and_clears_stale_fields(monkeypatch,
         def __init__(self, paths):
             self.api = FakeAPI()
 
+        def get_connections(self):
+            return self.api.request("GET", "/connections")
+
         def get_ai_status_groups(self):
             return state["groups"]
 
@@ -373,7 +376,7 @@ def test_dashboard_handles_null_connections_and_clears_stale_fields(monkeypatch,
             await pilot.pause(0.25)
             screen = app.query_one(DashboardScreen)
             assert str(screen.query_one("#dash-connections", Label).render()) == "0"
-            assert "6.0 KB" in str(screen.query_one("#dash-total", Label).render())
+            assert "6.00 KB" in str(screen.query_one("#dash-total", Label).render())
             assert "[::1]:9090" in str(screen.query_one("#dash-controller", Label).render())
             assert "兜底" in str(screen.query_one("#dash-ai-mode", Label).render())
 
@@ -472,7 +475,8 @@ def test_system_proxy_malformed_markers_symlink_permissions_broken_yaml_and_swit
             screen._write_shell_config(symlink_rc, "127.0.0.1:7895", status)
             assert symlink_rc.is_symlink()
             assert symlink_rc.resolve() == target_rc.resolve()
-            assert stat.S_IMODE(target_rc.stat().st_mode) == 0o644
+            if os.name != "nt":
+                assert stat.S_IMODE(target_rc.stat().st_mode) == 0o644
             assert "export http_proxy=http://127.0.0.1:7895" in target_rc.read_text(encoding="utf-8")
 
     asyncio.run(run_case())

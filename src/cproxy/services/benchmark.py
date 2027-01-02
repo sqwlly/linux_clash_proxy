@@ -122,11 +122,29 @@ def evaluate_providers(paths: AppPaths) -> list[ProviderScorecard]:
     rfile = runtime_file(paths)
     cfile = config_file(paths)
     try:
-        data = load_yaml_file(rfile) if rfile.exists() else load_yaml_file(cfile)
+        cfg_data = load_yaml_file(cfile) if cfile.exists() else {}
+    except Exception:
+        cfg_data = {}
+    if not isinstance(cfg_data, dict):
+        cfg_data = {}
+    try:
+        data = load_yaml_file(rfile) if rfile.exists() else dict(cfg_data)
     except Exception:
         data = {}
     if not isinstance(data, dict):
         data = {}
+    if cfg_data.get("verge-mode") is True and (not rfile.exists() or not data.get("proxies")):
+        try:
+            from .verge import configured_verge_dir, discover_clash_verge_config
+
+            v_dir = configured_verge_dir(paths) or discover_clash_verge_config().source_dir
+            v_runtime = (v_dir / "clash-verge.yaml") if v_dir is not None else None
+            if v_runtime is not None and v_runtime.is_file():
+                v_data = load_yaml_file(v_runtime)
+                if isinstance(v_data, dict):
+                    data = v_data
+        except Exception:
+            pass
 
     extra_names: list[str] = []
     raw_subs = data.get("subscriptions")

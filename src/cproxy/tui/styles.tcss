@@ -577,7 +577,7 @@ Toast.-error {
 }
 
 .compact .label-key {
-    width: 6;
+    width: 8;
 }
 
 /* dashboard 紧凑布局：行高自动自适应，避免窄终端（<100 列）挤出 traffic 卡片 */

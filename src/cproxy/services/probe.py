@@ -181,7 +181,11 @@ CLAUDE_BLOCKED_TTL_SECONDS = 12 * 3600.0
 _ACTIVE_PATHS_VAR: ContextVar[AppPaths | None] = ContextVar("cproxy_probe_active_paths", default=None)
 _ACTIVE_PATHS = _ACTIVE_PATHS_VAR
 _FRAGILE_STATE_LOCK = threading.RLock()
-_CONFIG_FRAGILE_CACHE: tuple[str, int, frozenset[str]] = ("", -1, frozenset())
+_CONFIG_FRAGILE_CACHE: tuple[str, tuple[int, int, int, int], frozenset[str]] = (
+    "",
+    (-1, -1, -1, -1),
+    frozenset(),
+)
 _WATCH_TTL_CACHES: dict[str, tuple[str, int, int, dict[str, float]]] = {}
 
 
@@ -242,24 +246,56 @@ def _load_config_fragile_nodes(paths: AppPaths) -> frozenset[str]:
     global _CONFIG_FRAGILE_CACHE
     try:
         from ..backend.runtime import is_stream_fragile_proxy
-        from ..config import config_file, read_config
+        from ..config import config_file, load_yaml_file, read_config
 
         cfg_path = config_file(paths)
-        if not cfg_path.exists():
+        cfg_exists = cfg_path.exists()
+        proxies: list[Any] = []
+        verge_sig: tuple[str, int, int] = ("", -1, -1)
+        cfg_sig: tuple[str, int, int] = ("", -1, -1)
+        if cfg_exists:
+            st = cfg_path.stat()
+            cfg_sig = (str(cfg_path), st.st_mtime_ns, st.st_size)
+            cfg = read_config(paths)
+            raw_proxies = cfg.get("proxies") if isinstance(cfg, dict) else None
+            if isinstance(raw_proxies, list):
+                proxies = list(raw_proxies)
+            verge_mode = isinstance(cfg, dict) and bool(cfg.get("verge-mode"))
+        else:
+            verge_mode = False
+
+        verge_runtime_path: Path | None = None
+        if verge_mode and not proxies:
+            try:
+                from .verge import configured_verge_dir, discover_clash_verge_config
+
+                v_dir = configured_verge_dir(paths) or discover_clash_verge_config().source_dir
+                if v_dir is not None and (v_dir / "clash-verge.yaml").is_file():
+                    verge_runtime_path = v_dir / "clash-verge.yaml"
+                    vst = verge_runtime_path.stat()
+                    verge_sig = (str(verge_runtime_path), vst.st_mtime_ns, vst.st_size)
+            except Exception:
+                verge_runtime_path = None
+
+        if not cfg_exists and verge_runtime_path is None:
             return frozenset()
-        mtime_ns = cfg_path.stat().st_mtime_ns
-        key = str(cfg_path)
+        cache_key = f"{cfg_sig[0]}|{verge_sig[0]}"
+        cache_stamp = (cfg_sig[1], cfg_sig[2], verge_sig[1], verge_sig[2])
         with _FRAGILE_STATE_LOCK:
-            if _CONFIG_FRAGILE_CACHE[0] == key and _CONFIG_FRAGILE_CACHE[1] == mtime_ns:
+            if _CONFIG_FRAGILE_CACHE[0] == cache_key and _CONFIG_FRAGILE_CACHE[1] == cache_stamp:
                 return _CONFIG_FRAGILE_CACHE[2]
-        cfg = read_config(paths)
+        if verge_runtime_path is not None:
+            v_data = load_yaml_file(verge_runtime_path)
+            v_proxies = v_data.get("proxies") if isinstance(v_data, dict) else None
+            if isinstance(v_proxies, list):
+                proxies = list(v_proxies)
         fragile = frozenset(
             str(p.get("name") or "")
-            for p in (cfg.get("proxies") or [])
+            for p in proxies
             if isinstance(p, dict) and p.get("name") and is_stream_fragile_proxy(p, str(p.get("name") or ""))
         )
         with _FRAGILE_STATE_LOCK:
-            _CONFIG_FRAGILE_CACHE = (key, mtime_ns, fragile)
+            _CONFIG_FRAGILE_CACHE = (cache_key, cache_stamp, fragile)
         return fragile
     except Exception:
         return frozenset()
@@ -467,9 +503,26 @@ def simulate_gemini_stream_hold(
     tls_sock: ssl.SSLSocket | None = None
     try:
         raw_sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+        auth_header = ""
+        eff_paths = _ACTIVE_PATHS_VAR.get()
+        if eff_paths is not None:
+            try:
+                import base64
+
+                from ..config import read_config
+
+                auth_list = read_config(eff_paths).get("authentication")
+                if isinstance(auth_list, list) and auth_list:
+                    cred = str(auth_list[0]).strip()
+                    if cred:
+                        token = base64.b64encode(cred.encode("utf-8")).decode("ascii")
+                        auth_header = f"Proxy-Authorization: Basic {token}\r\n"
+            except Exception:
+                auth_header = ""
         connect_req = (
             f"CONNECT {GEMINI_HOLD_HOST}:{GEMINI_HOLD_PORT} HTTP/1.1\r\n"
-            f"Host: {GEMINI_HOLD_HOST}:{GEMINI_HOLD_PORT}\r\n\r\n"
+            f"Host: {GEMINI_HOLD_HOST}:{GEMINI_HOLD_PORT}\r\n"
+            f"{auth_header}\r\n"
         ).encode("ascii")
         raw_sock.sendall(connect_req)
         banner = bytearray()
@@ -505,6 +558,13 @@ def simulate_gemini_stream_hold(
         status_line = bytes(resp).splitlines()[0].decode("latin-1", "replace").strip()
         if not status_line.startswith("HTTP/1."):
             return False, f"非预期响应: {status_line}"
+        status_parts = status_line.split()
+        try:
+            status_code = int(status_parts[1]) if len(status_parts) >= 2 else 0
+        except ValueError:
+            status_code = 0
+        if status_code >= 500 or status_code == 0:
+            return False, f"上游错误响应: {status_line}"
         return True, status_line
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
@@ -735,6 +795,11 @@ def _preview_reason(
     penalize_claude_blocked: bool = False,
 ) -> str:
     if not verdict.stable:
+        if (
+            (penalize_gemini_geo_blocked and is_gemini_geo_blocked(current))
+            or (penalize_claude_blocked and is_claude_blocked(current))
+        ) and best is not None and best.success_count > 0:
+            return ""
         if not current_verdict.stable:
             return switch_skip_reason(
                 best,
@@ -988,7 +1053,11 @@ class ProbeService:
                     query = QueryService(self.paths)
                     query.api = self.api
                     for grp, _target in reversed(path):
-                        if grp not in ("AI-GEMINI", "AI-CLAUDE") or is_iepl_node(current):
+                        was_geo_blocked = (
+                            (grp == "AI-GEMINI" and is_gemini_geo_blocked(current))
+                            or (grp == "AI-CLAUDE" and is_claude_blocked(current))
+                        )
+                        if grp not in ("AI-GEMINI", "AI-CLAUDE") or is_iepl_node(current) or was_geo_blocked:
                             query._drop_stale_ai_connections(grp, keep_leaf=best.name)
                 except Exception:
                     pass

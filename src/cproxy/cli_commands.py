@@ -49,6 +49,29 @@ from .structured_output import emit_json
 
 
 def _apply_runtime_reload_if_needed(paths: AppPaths) -> bool:
+    try:
+        from .config import read_config
+
+        cfg = read_config(paths)
+    except Exception:
+        cfg = {}
+    if isinstance(cfg, dict) and cfg.get("verge-mode") is True:
+        try:
+            from .services.verge import (
+                configured_verge_dir,
+                discover_clash_verge_config,
+                export_verge_script,
+                inject_verge_global_script,
+                try_hot_reload_verge_runtime,
+            )
+
+            target_dir = configured_verge_dir(paths) or discover_clash_verge_config().source_dir
+            if target_dir is not None and target_dir.is_dir():
+                inject_verge_global_script(target_dir, paths=paths)
+            export_verge_script(paths.config_dir / "clash-verge-script.js", paths=paths)
+            return try_hot_reload_verge_runtime(paths, verge_dir=target_dir, force=True)
+        except Exception:
+            return False
     runtime_path = render_runtime(paths)
     return ProcessBackend(paths).reload_if_running(runtime_path)
 
@@ -291,6 +314,7 @@ def _run_unban(
     *,
     clear_all: bool = False,
     apply: bool = False,
+    as_json: bool = False,
 ) -> int:
     from .services.ban import remove_ban
 
@@ -299,13 +323,26 @@ def _run_unban(
         return 2
     removed = remove_ban(paths, pattern, clear_all=clear_all)
     if not removed:
+        if as_json:
+            emit_json("unban", {"removed": [], "applied": False, "hot_reloaded": False})
+            return 0
         target_desc = "全部规则" if clear_all else f"[{pattern}]"
         print(f"未找到匹配的节点屏蔽规则: {target_desc}")
+        return 0
+    reloaded = _apply_runtime_reload_if_needed(paths) if apply else False
+    if as_json:
+        emit_json(
+            "unban",
+            {
+                "removed": [item.pattern for item in removed],
+                "applied": apply,
+                "hot_reloaded": reloaded,
+            },
+        )
         return 0
     names = "、".join(item.pattern for item in removed)
     print(f"已解除屏蔽 ({len(removed)} 条): {names}")
     if apply:
-        reloaded = _apply_runtime_reload_if_needed(paths)
         print("运行配置: " + ("已重渲染并热重载生效" if reloaded else "已重渲染（代理未运行）"))
     return 0
 
@@ -372,10 +409,20 @@ def _run_notify(
     return 0
 
 
-def _run_prompt(paths: AppPaths, *, fmt: str = "compact", raw: bool = False) -> int:
+def _run_prompt(paths: AppPaths, *, fmt: str = "compact", raw: bool = False, as_json: bool = False) -> int:
     from .services.prompt import collect_prompt_snapshot, format_prompt
 
     snapshot = collect_prompt_snapshot(paths)
+    if as_json:
+        emit_json(
+            "prompt",
+            {
+                "format": fmt,
+                "text": format_prompt(snapshot, fmt=fmt, raw=raw),
+                "snapshot": snapshot,
+            },
+        )
+        return 0
     print(format_prompt(snapshot, fmt=fmt, raw=raw))
     return 0
 

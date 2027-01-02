@@ -643,8 +643,8 @@ def test_windows_daemon_uses_dedicated_process_name():
     assert 'Assert-NativeSuccess "cproxy 安装"' in script
     assert 'Assert-NativeSuccess "Clash Verge 旁路集成"' in script
     assert 'Assert-NativeSuccess "首轮 AI 看护"' in script
-    assert 'throw "Verge 状态核验在 30 秒内未通过"' in script
-    assert 'Assert-NativeSuccess "Verge 状态展示"' in script
+    assert "30 秒内 Verge 状态尚未完全就绪" in script
+    assert "& $PythonExe -m cproxy.cli verge status" in script
     assert "sys.version_info[:2]" in script
     assert "Get-FileHash -Algorithm SHA256" in script
     assert "$env:CPROXY_VERGE_SECRET = $Secret" in script

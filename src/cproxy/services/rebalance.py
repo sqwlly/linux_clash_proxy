@@ -608,7 +608,11 @@ class RebalanceService:
             claude_switched_to = self._switch_if_current_unstable(
                 claude_report, effective_claude_order[0], AI_CLAUDE_GROUP
             )
-            if type(probe_service) is ProbeService and not os.environ.get("PYTEST_CURRENT_TEST"):
+            if (
+                not is_external
+                and type(probe_service) is ProbeService
+                and not os.environ.get("PYTEST_CURRENT_TEST")
+            ):
                 effective_claude_order, claude_switched_to = self._verify_claude_api_eligibility(
                     list(effective_claude_order),
                     claude_order_path,
@@ -703,7 +707,19 @@ class RebalanceService:
         if demoted:
             try:
                 _atomic_write_json(Path(order_path), ordered)
-            except OSError:
+                rt_path = RuntimeBackend(self.paths).render_runtime()
+                from .ai_watch import has_any_inflight_ai_connection
+
+                api_inst = APIBackend(self.paths)
+                proc_inst = ProcessBackend(self.paths)
+                if proc_inst.is_running() and not has_any_inflight_ai_connection(self.paths, api_inst):
+                    try:
+                        api_inst.reload_config(str(rt_path))
+                        if hasattr(proc_inst, "mark_runtime_applied"):
+                            proc_inst.mark_runtime_applied(rt_path)
+                    except Exception:
+                        pass
+            except Exception:
                 pass
         return ordered, switched_to
 
@@ -900,7 +916,19 @@ class RebalanceService:
         if demoted:
             try:
                 _atomic_write_json(Path(order_path), ordered)
-            except OSError:
+                rt_path = RuntimeBackend(self.paths).render_runtime()
+                from .ai_watch import has_any_inflight_ai_connection
+
+                api_inst = APIBackend(self.paths)
+                proc_inst = ProcessBackend(self.paths)
+                if proc_inst.is_running() and not has_any_inflight_ai_connection(self.paths, api_inst):
+                    try:
+                        api_inst.reload_config(str(rt_path))
+                        if hasattr(proc_inst, "mark_runtime_applied"):
+                            proc_inst.mark_runtime_applied(rt_path)
+                    except Exception:
+                        pass
+            except Exception:
                 pass
         return ordered, switched_to
 

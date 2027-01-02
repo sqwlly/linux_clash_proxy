@@ -2,6 +2,27 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增与改进
+
+- **全栈审计与可靠性收口**（2027-01）：
+  - **路由与 DNS 一致性**：`RULE-SET,ChinaMax,DIRECT,no-resolve` 消除海外域名本地 DNS 泄漏并移除内置 `ChinaMax.yml` 过宽的 `DOMAIN-KEYWORD,stripe`；修复 `_is_ai_conflict_rule` 校验目标段 `parts[2]`；裸地区码偏好保持非 IEPL 节点优先（精确节点名钉选仍置顶）；`codex`/`claude` 保活规则排除桌面浏览器进程；`block-google-clearcut` 可配置（默认 `true`）；Fake-IP 模式同步清理 `nameserver-policy` 并移除 `fallback`/`fallback-filter`/`respect-rules`；`clash-verge-script.js` 移植 OpenAI Anycast Hosts 修复（`172.64.155.209`）、`CUSTOM_RULES`、`MAX_AI_MULTIPLIER`、`ENABLE_GAME_DIRECT_RULES`、`BLOCK_GOOGLE_CLEARCUT`、收紧 `TRUSTED_DOMESTIC_DNS_RE` 并尊重 `fake-ip-filter-mode: whitelist`；`nodelist.py` 补齐 5 个面板信息标记
+  - **Clash Verge 与 `why.py` 修复**：`inject_verge_global_script` 收集并避让订阅局部 `option.script`；`render_verge_preprocess_script` 单次按行锚定注入倍率、自定义规则与开关；`try_hot_reload_verge_runtime` 保留 `AI-AUTO` 并重跑高倍率沉底；持久化 `verge-dir` 并同步至 `ai_prefer`、`why`、`probe`、`ai_watch`、`doctor`、`benchmark` 与 `cproxy rule --apply`；`check_verge_effectiveness` 在挂载 `AI-CLAUDE` 时强制校验规则与看护结果；`why.py` 支持 `FINAL`、`GEOIP,LAN`/`GEOIP,CN`（按行缓存索引替代完整 YAML 解析）、`rules/`/`providers/` 子目录、精确主机匹配自动推断进程及 `H2-KEEPALIVE` 回溯真实出口链路
+  - **安全与并发加固**：`security.py` 补齐 CGNAT、非规范 IPv4（十进制/十六进制/八进制）、DNS 解析开关、`allow-lan-unauthenticated`、`permissive-controller-cors`、POSIX 文件权限与空白 `secret` 校验；`refresh.py` 新增 `_sanitize_subscription_providers` 与失败回滚，扩展 `SUBSCRIPTION_STRIP_KEYS`；`h2_certs.py` 加固 CA 信任检测、证书续期校验、锁与超时；`h2_keepalive.py` 补齐 H2/WS 空闲超时、写锁串行 `drain()`、统计锁外落盘回滚、叶子证书热重载与日志轮转；`ai_watch.py` 消除 AB-BA 死锁并加锁保护 `conn-activity.json`
+  - **模块化拆分与 TUI/CLI/打包对齐**：将 `cli_render.py` 拆出 `cli_tables.py` 与 `cli_render_status.py`（迁入 Verge 状态渲染），`ai_watch.py` 拆出 `ai_watch_logs.py` 与 `ai_watch_conn.py`，`h2_keepalive.py` 拆出 `h2_ws.py` 与 `h2_bridge.py`，`verge.py` 拆出 `verge_script.py`（均保留完整向后兼容重导出）；收敛 `ai_registry.py`；TUI 补齐 `AI-CLAUDE` 行、窄屏 `label-key` 宽度与 `AUTO-BEST` 展示；13 条 CLI 命令补齐 `--json` 信封，`tun status --apply` 返回退出码 `2`；`pyproject.toml` 拆出 `[keepalive]` 与 `[all]` extra，`install.sh` 动态读取依赖并支持 PEP 668，`install-verge-task.ps1` 增加 `-NoKeepalive` 与 `--upgrade-strategy only-if-needed`；迁移 `deep-research-report.md` 至 `docs/enterprise-tui/source-research-report.md` 并统一 `.gitattributes` LF 换行
+
+### Post-1.2.0 历史提交归档
+
+- **`ea7de5b`** 修复 Verge 跨机场审计 6 项边界缺陷（IEPL 排序、IP 规则集 `no-resolve`、同源订阅切换与 `unfix`）
+- **`b756dce`** 新增 `AUTO-BEST` 跨机场无感优选、DNS 自愈与切订阅防污染
+- **`d3c2f77`** 补齐 `GEOSITE,cn` 直连与 Fake-IP 国内 DNS 去 `fallback`，自愈局部脚本规则抢占
+- **`75adf39`** `ai-watch` 增加 `gemini.google.com` 网页端可达性探测
+- **`5a4de0c`** 修复 OpenAI auth 路由与 fallback 偏好
+- **`3e320b5`** `ai-watch` 覆盖 Antigravity v2.42+ `aicode` 日志、共享日志去遮蔽与被动切流脏节点标脏
+- **`c26f001`** Verge 停止将 Cloudflare 验证域名劫持进 AI 出口组
+- **`406f3c1`** 对齐 `cproxy status` 与 `telemetry` 的出口/保活/默认路由真实口径及紧凑响应式布局
+
 ## [1.2.0] - 2026-11-29
 
 ### 新增
@@ -151,4 +172,6 @@
 - `proxy.sh` 工作流冻结新功能，退役条件见 `docs/plans/2026-07-18-proxy-sh-retirement.md`
 
 [1.1.0]: https://github.com/sqwlly/linux_clash_proxy/releases/tag/v1.1.0
+[1.2.0]: https://github.com/sqwlly/linux_clash_proxy/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/sqwlly/linux_clash_proxy/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/sqwlly/linux_clash_proxy/releases/tag/v1.0.0

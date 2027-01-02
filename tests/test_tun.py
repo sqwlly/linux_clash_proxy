@@ -237,5 +237,5 @@ def test_cli_status_json_and_completion(configured, monkeypatch, capsys):
 
 def test_cli_rejects_status_apply(configured, monkeypatch, capsys):
     monkeypatch.setattr(cli, "default_paths", lambda: configured)
-    assert cli.run(["tun", "status", "--apply"]) == 1
+    assert cli.run(["tun", "status", "--apply"]) == 2
     assert "只能与 tun on/off" in capsys.readouterr().err

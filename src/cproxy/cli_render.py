@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import sys
 import time
 from collections.abc import Callable, Sequence
-from datetime import UTC, date, datetime, timedelta
-from functools import lru_cache
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +25,169 @@ from .backend.runtime import (
     resolve_ai_route,
 )
 from .backend.runtime_metrics import collect_runtime_metrics
-from .config import AppPaths, default_paths, log_file, read_config
+from .cli_render_status import (
+    _SUBSCRIPTION_EXPIRE_NOTICE_DAYS as _SUBSCRIPTION_EXPIRE_NOTICE_DAYS,
+)
+from .cli_render_status import (
+    _SUBSCRIPTION_EXPIRE_SOON_DAYS as _SUBSCRIPTION_EXPIRE_SOON_DAYS,
+)
+from .cli_render_status import (
+    _SUBSCRIPTION_LOW_RATIO as _SUBSCRIPTION_LOW_RATIO,
+)
+from .cli_render_status import (
+    _SUBSCRIPTION_STALE_HOURS as _SUBSCRIPTION_STALE_HOURS,
+)
+from .cli_render_status import (
+    _egress_delay_cell as _egress_delay_cell,
+)
+from .cli_render_status import (
+    _egress_keepalive_cell as _egress_keepalive_cell,
+)
+from .cli_render_status import (
+    _find_h2_keepalive_info as _find_h2_keepalive_info,
+)
+from .cli_render_status import (
+    _format_sched_duration as _format_sched_duration,
+)
+from .cli_render_status import (
+    _format_subscription_usage as _format_subscription_usage,
+)
+from .cli_render_status import (
+    _print_verge_status as _print_verge_status,
+)
+from .cli_render_status import (
+    _print_verge_tick as _print_verge_tick,
+)
+from .cli_render_status import (
+    _render_subscription_info as _render_subscription_info,
+)
+from .cli_render_status import (
+    _safe_timestamp_date as _safe_timestamp_date,
+)
+from .cli_render_status import (
+    _subscription_stale_suffix as _subscription_stale_suffix,
+)
+from .cli_tables import (
+    _SECTION_RULE_WIDTH as _SECTION_RULE_WIDTH,
+)
+from .cli_tables import (
+    _TABLE_GUTTER as _TABLE_GUTTER,
+)
+from .cli_tables import (
+    ANSI_BLUE as ANSI_BLUE,
+)
+from .cli_tables import (
+    ANSI_BOLD as ANSI_BOLD,
+)
+from .cli_tables import (
+    ANSI_CYAN as ANSI_CYAN,
+)
+from .cli_tables import (
+    ANSI_DIM as ANSI_DIM,
+)
+from .cli_tables import (
+    ANSI_GREEN as ANSI_GREEN,
+)
+from .cli_tables import (
+    ANSI_MAGENTA as ANSI_MAGENTA,
+)
+from .cli_tables import (
+    ANSI_RED as ANSI_RED,
+)
+from .cli_tables import (
+    ANSI_RESET as ANSI_RESET,
+)
+from .cli_tables import (
+    ANSI_YELLOW as ANSI_YELLOW,
+)
+from .cli_tables import (
+    NEGATIVE_STATUSES as NEGATIVE_STATUSES,
+)
+from .cli_tables import (
+    POSITIVE_STATUSES as POSITIVE_STATUSES,
+)
+from .cli_tables import (
+    STATUS_ICONS as STATUS_ICONS,
+)
+from .cli_tables import (
+    WARNING_STATUSES as WARNING_STATUSES,
+)
+from .cli_tables import (
+    TableCell as TableCell,
+)
+from .cli_tables import (
+    _accent as _accent,
+)
+from .cli_tables import (
+    _box_cell as _box_cell,
+)
+from .cli_tables import (
+    _color_enabled as _color_enabled,
+)
+from .cli_tables import (
+    _color_mode as _color_mode,
+)
+from .cli_tables import (
+    _falsey as _falsey,
+)
+from .cli_tables import (
+    _format_compact_int as _format_compact_int,
+)
+from .cli_tables import (
+    _icons_enabled as _icons_enabled,
+)
+from .cli_tables import (
+    _output_config as _output_config,
+)
+from .cli_tables import (
+    _print_section as _print_section,
+)
+from .cli_tables import (
+    _render_kv as _render_kv,
+)
+from .cli_tables import (
+    _render_rounded_table as _render_rounded_table,
+)
+from .cli_tables import (
+    _render_table as _render_table,
+)
+from .cli_tables import (
+    _sched_phase_bar as _sched_phase_bar,
+)
+from .cli_tables import (
+    _section_heading as _section_heading,
+)
+from .cli_tables import (
+    _section_rule as _section_rule,
+)
+from .cli_tables import (
+    _section_title as _section_title,
+)
+from .cli_tables import (
+    _status_cell as _status_cell,
+)
+from .cli_tables import (
+    _status_label as _status_label,
+)
+from .cli_tables import (
+    _strip_flag_chars as _strip_flag_chars,
+)
+from .cli_tables import (
+    _style as _style,
+)
+from .cli_tables import (
+    _table_widths as _table_widths,
+)
+from .cli_tables import (
+    _truncate_display as _truncate_display,
+)
+from .cli_tables import (
+    _truthy as _truthy,
+)
+from .cli_tables import (
+    print_error as print_error,
+)
+from .config import AppPaths, default_paths, log_file
 from .diagnostics import ConnectivityReport, GroupCheckReport, run_ai_probe
 from .doctor import LOW_QUOTA_FAIL_BYTES, LOW_QUOTA_WARN_BYTES, run_doctor
 from .feedback import Spinner
@@ -41,7 +201,7 @@ from .services.ops import build_incident, get_active_ai_processes, get_ai_connec
 from .services.probe_history import load_history_rows, probe_history_file
 from .services.query import QueryService
 from .services.refresh import RefreshReport
-from .services.subscription_info import SubscriptionUsage, display_entries
+from .services.subscription_info import display_entries
 from .services.switch_tree import delay_label as _delay_label
 from .services.switch_tree import lookup_choice, resolve_group_query
 from .services.traffic import ProcessTrafficReport, TrafficService, format_bytes
@@ -58,35 +218,6 @@ from .structured_output import emit_json
 from .textwidth import display_width as _display_width
 from .textwidth import pad_left as _pad_left
 from .textwidth import pad_right as _pad_right
-
-ANSI_RESET = "\033[0m"
-ANSI_BOLD = "\033[1m"
-ANSI_DIM = "\033[2m"
-ANSI_BLUE = "\033[34m"
-ANSI_GREEN = "\033[32m"
-ANSI_YELLOW = "\033[33m"
-ANSI_RED = "\033[31m"
-ANSI_CYAN = "\033[36m"
-ANSI_MAGENTA = "\033[35m"
-
-POSITIVE_STATUSES = {"正常", "运行中", "可访问", "已就绪", "已启用"}
-WARNING_STATUSES = {"部分异常", "待刷新", "未知"}
-NEGATIVE_STATUSES = {"失败", "异常", "未运行", "不可访问"}
-
-STATUS_ICONS = {
-    "正常": "✓",
-    "运行中": "●",
-    "可访问": "✓",
-    "已就绪": "✓",
-    "已启用": "✓",
-    "部分异常": "!",
-    "待刷新": "!",
-    "未知": "?",
-    "失败": "✗",
-    "异常": "✗",
-    "未运行": "○",
-    "不可访问": "✗",
-}
 
 
 def _get_group(groups: dict, name: str):
@@ -109,232 +240,45 @@ def _group_value(group, key: str, default=None):
     return group.get(key, default)
 
 
-@lru_cache(maxsize=1)
-def _output_config() -> dict:
-    try:
-        return read_config(default_paths())
-    except Exception:
-        return {}
 
 
-def _truthy(value: object) -> bool:
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _falsey(value: object) -> bool:
-    return str(value).strip().lower() in {"0", "false", "no", "off"}
 
 
-def _color_mode() -> str:
-    env_mode = os.environ.get("CPROXY_COLOR")
-    if env_mode:
-        normalized = env_mode.strip().lower()
-        if normalized in {"auto", "always", "never"}:
-            return normalized
-
-    if os.environ.get("FORCE_COLOR") == "1":
-        return "always"
-    if os.environ.get("NO_COLOR"):
-        return "never"
-
-    config = _output_config()
-    if "output-color" in config:
-        config_mode = str(config.get("output-color")).strip().lower()
-        if config_mode in {"auto", "always", "never"}:
-            return config_mode
-
-    # 如果配置中未显式声明 output-color，在 CLI 侧保持更保守行为：
-    # 无图标输出时按 auto（TTY 自动），有图标时默认恢复为 always，兼容之前的开箱即用体验。
-    if _icons_enabled():
-        return "always"
-
-    return "auto"
 
 
-def _color_enabled(stream: object | None = None) -> bool:
-    """是否上色。`stream=None` 时按 stdout 判定（历史行为）；传 stderr 则按 stderr 判。
-
-    门控规则（CPROXY_COLOR / NO_COLOR / FORCE_COLOR / config 的 output-color）
-    仍由 `_color_mode()` 单点决定，这里只负责挑 TTY。
-    """
-    mode = _color_mode()
-    if mode == "always":
-        return True
-    if mode == "never":
-        return False
-    target = sys.stdout if stream is None else stream
-    isatty = getattr(target, "isatty", None)
-    return bool(isatty()) if callable(isatty) else False
 
 
-def _icons_enabled() -> bool:
-    env_icons = os.environ.get("CPROXY_ICONS")
-    if env_icons:
-        if _truthy(env_icons):
-            return True
-        if _falsey(env_icons):
-            return False
-
-    config = _output_config()
-    if "output-icons" not in config and os.environ.get("NO_COLOR"):
-        return False
-
-    config_icons = config.get("output-icons", False)
-    if isinstance(config_icons, bool):
-        return config_icons
-    if _truthy(config_icons):
-        return True
-    if _falsey(config_icons):
-        return False
-    return False
 
 
-def _style(text: object, *codes: str, stream: object | None = None) -> str:
-    content = str(text)
-    if not _color_enabled(stream) or not codes:
-        return content
-    return f"{''.join(codes)}{content}{ANSI_RESET}"
 
 
-def print_error(message: object) -> None:
-    """统一的 stderr 错误出口：整条着红，非 TTY / NO_COLOR 下逐字降级。
-
-    整条包裹而非只染「错误: 」前缀是刻意的——测试断言
-    `"错误: Mihomo API 不可访问" in stderr`，只染前缀会把 ANSI 复位码插进
-    这个子串中间，反而打爆断言。
-    """
-    print(_style(message, ANSI_RED, stream=sys.stderr), file=sys.stderr)
 
 
-def _section_title(title: str) -> str:
-    return _style(title, ANSI_BOLD, ANSI_BLUE)
 
 
-def _accent(text: object) -> str:
-    return _style(text, ANSI_CYAN)
 
 
-def _status_cell(text: str) -> tuple[str, tuple[str, ...]]:
-    """状态文案 → 「带图标的文本 + 上色码」。
-
-    文本与色码**分开**返回：表格要先把文本 pad 到列宽、再上色（见 `_render_table`），
-    否则 ANSI 转义会掺进宽度计算。图标受 `_icons_enabled()` 门控（`NO_COLOR` 下
-    同时关掉颜色与图标）。
-
-    注：图标现在与文本同色（此前图标是无色、文本有色），属刻意的外观统一。
-    """
-    if text in POSITIVE_STATUSES:
-        codes: tuple[str, ...] = (ANSI_GREEN,)
-    elif text in WARNING_STATUSES:
-        codes = (ANSI_YELLOW,)
-    elif text in NEGATIVE_STATUSES:
-        codes = (ANSI_RED,)
-    else:
-        codes = ()
-    icon = STATUS_ICONS.get(text) if _icons_enabled() else None
-    return (f"{icon} {text}" if icon else text), codes
 
 
-def _status_label(text: str) -> str:
-    label, codes = _status_cell(text)
-    return _style(label, *codes)
-
-
-def _section_heading(title: str, *, icon: str = "▸") -> str:
-    """区块标题文本；图标随 `_icons_enabled()` 开关（沿用历史 legacy `proxy.sh` 的
-    `section_label`，该脚本已于 2026-10-17 删除）。
-
-    与 :func:`_section_title` 的分工：`_section_title` 只是“加粗蓝字”原语，也被
-    通知类文本复用；本函数专用于**区块标题**，因此承载图标门控。
-    """
-    return _section_title(f"{icon} {title}" if _icons_enabled() else title)
 
 
 # 区块标题下划线宽度：定长横线给面板以“标题带”的分隔感，宽度不随标题
 # 变化（CJK 标题长短不一，随标题定宽会显得零碎）
-_SECTION_RULE_WIDTH = 36
 
 
-def _section_rule() -> str:
-    """标题下的细分隔线；配色与标题一致，NO_COLOR 下为普通横线。"""
-    return _style("─" * _SECTION_RULE_WIDTH, ANSI_BLUE)
 
 
-def _print_section(title: str, *, rule: bool = True) -> None:
-    print(_section_heading(title))
-    if rule:
-        print(_section_rule())
 
 
 #: 表格列间距
-_TABLE_GUTTER = "  "
 
 #: 表格单元格：`(未着色文本, 上色码)`
-TableCell = tuple[str, tuple[str, ...]]
 
 
-def _table_widths(headers: list[str], rows: list[list[TableCell]]) -> list[int]:
-    """逐列宽度（取表头与所有单元格文本的最大显示宽度）。"""
-    return [
-        max([_display_width(headers[i]), *(_display_width(row[i][0]) for row in rows)])
-        for i in range(len(headers))
-    ]
 
 
-def _render_table(
-    headers: list[str],
-    rows: list[list[TableCell]],
-    *,
-    aligns: list[str] | None = None,
-    widths: list[int] | None = None,
-    grid: bool = False,
-) -> None:
-    """渲染列对齐的表格。
-
-    单元格传**未着色文本 + 上色码**，pad 到列宽之后再上色——与
-    `_render_traffic_table` 同一心法，ANSI 转义不会掺进宽度计算（CJK 走
-    `display_width`）。`aligns` 逐列给 `"l"`/`"r"`，缺省全左；表头加粗。
-
-    `grid=True` 时画出完整的行列分隔线（`│` 竖线 + 表头下与各行间的 `─` 横线，
-    浅色），表宽相应变宽；缺省只用列间距，留给不需要视觉重量表的调用方。
-
-    列宽完全由内容决定，不感知终端宽度：过窄的终端会折行，但不会丢信息。
-    """
-    if not rows:
-        return
-    aligns = aligns or ["l"] * len(headers)
-    widths = widths if widths is not None else _table_widths(headers, rows)
-
-    def cells_of(row: list[TableCell]) -> list[str]:
-        out = []
-        for (text, codes), width, align in zip(row, widths, aligns, strict=True):
-            padded = _pad_left(text, width) if align == "r" else _pad_right(text, width)
-            out.append(_style(padded, *codes))
-        return out
-
-    if grid:
-        # 每列左右各留一空格，边框用浅色以免压过内容
-        def grid_line(cells: list[str]) -> str:
-            return _style("│ ", ANSI_DIM) + _style(" │ ", ANSI_DIM).join(cells) + _style(" │", ANSI_DIM)
-
-        def node(left: str, mid: str, right: str) -> str:
-            return _style(left + mid.join("─" * (width + 2) for width in widths) + right, ANSI_DIM)
-
-        print(node("┌", "┬", "┐"))
-        print(grid_line(cells_of([(header, (ANSI_BOLD,)) for header in headers])))
-        # 逐行之间也画横线：只隔列不隔行时，相邻行的值容易连读成同一格
-        for row in rows:
-            print(node("├", "┼", "┤"))
-            print(grid_line(cells_of(row)))
-        print(node("└", "┴", "┘"))
-        return
-
-    def plain_line(cells: list[str]) -> str:
-        return _TABLE_GUTTER.join(cells).rstrip()
-
-    print(plain_line(cells_of([(header, (ANSI_BOLD,)) for header in headers])))
-    for row in rows:
-        print(plain_line(cells_of(row)))
 
 
 def _exit_summary(group_name: object, node: object, delay: object) -> str:
@@ -901,96 +845,16 @@ def _render_process_traffic(report: ProcessTrafficReport | None) -> None:
 
 # 订阅用量着色/提示阈值：余量不足 20% 转黄、耗尽转红；到期 7 天内转黄、
 # 已过期转红；记录超 48h（订阅每日 04:00 刷新）标注数据截至时间
-_SUBSCRIPTION_LOW_RATIO = 0.2
-_SUBSCRIPTION_EXPIRE_SOON_DAYS = 7
-_SUBSCRIPTION_EXPIRE_NOTICE_DAYS = 30
-_SUBSCRIPTION_STALE_HOURS = 48
 
 
-def _format_subscription_usage(usage: SubscriptionUsage) -> str:
-    """单条订阅用量一行：剩余/总量（含已用占比）与到期日。
-
-    按余量与到期紧迫度着色（正常绿 / 偏低黄 / 耗尽或过期红）；
-    total 缺失时退化为展示已用上下行。
-    """
-    parts: list[str] = []
-    if usage.total:
-        remaining = usage.remaining or 0
-        pct_used = min(100.0, usage.used / usage.total * 100)
-        bar_w = 16
-        rem_cells = max(0, min(bar_w, round((remaining / usage.total) * bar_w)))
-        quota_bar = "█" * rem_cells + "░" * (bar_w - rem_cells)
-        text = f"[{quota_bar}]  剩余 {format_bytes(remaining)} / {format_bytes(usage.total)}（已用 {pct_used:.1f}%）"
-        if remaining <= 0:
-            color = ANSI_RED
-        elif remaining < usage.total * _SUBSCRIPTION_LOW_RATIO:
-            color = ANSI_YELLOW
-        else:
-            color = ANSI_GREEN
-        parts.append(_style(text, color))
-    else:
-        parts.append(f"已用 ↓{format_bytes(usage.download or 0)} ↑{format_bytes(usage.upload or 0)}")
-    if usage.expire:
-        expire_day = _safe_timestamp_date(usage.expire)
-        if expire_day is not None:
-            days = (expire_day - date.today()).days
-            text = f"到期 {expire_day:%Y-%m-%d}"
-            if days < 0:
-                parts.append(_style(f"{text}（已过期 {-days} 天）", ANSI_RED))
-            elif days <= _SUBSCRIPTION_EXPIRE_SOON_DAYS:
-                parts.append(_style(f"{text}（剩 {days} 天）", ANSI_YELLOW))
-            elif days <= _SUBSCRIPTION_EXPIRE_NOTICE_DAYS:
-                parts.append(f"{text}（剩 {days} 天）")
-            else:
-                parts.append(text)
-    stale = _subscription_stale_suffix(usage)
-    if stale:
-        parts.append(stale)
-    return " · ".join(parts)
 
 
-def _safe_timestamp_date(timestamp: int) -> date | None:
-    """Unix 秒 → 本地日期；越界/畸形值返回 None（跳过到期行，不崩面板）。"""
-    try:
-        return datetime.fromtimestamp(timestamp).date()
-    except (ValueError, OSError, OverflowError):
-        return None
 
 
-def _subscription_stale_suffix(usage: SubscriptionUsage) -> str:
-    """记录超 48h 未更新时标注数据截至时间，提示订阅刷新可能已失败。"""
-    try:
-        updated = datetime.fromisoformat(usage.updated_at)
-        age = datetime.now() - updated
-    except (ValueError, TypeError):
-        # 畸形时间串，或带时区的 aware 时间与本地 naive 相减
-        return ""
-    if age < timedelta(hours=_SUBSCRIPTION_STALE_HOURS):
-        return ""
-    return f"数据截至 {updated:%m-%d %H:%M}"
 
 
-def _render_subscription_info(entries: list[tuple[str, SubscriptionUsage]]) -> None:
-    """「订阅」区块：主订阅在前、附加机场按配置顺序，各自一行用量。"""
-    if not entries:
-        return
-    print()
-    _print_section("订阅")
-    _render_kv([(label, _format_subscription_usage(usage)) for label, usage in entries])
 
 
-def _format_sched_duration(seconds: object, *, suffix: str) -> str:
-    if not isinstance(seconds, (int, float)):
-        return "-"
-    sec = max(0, int(round(float(seconds))))
-    if sec < 60:
-        return f"{sec}s {suffix}"
-    if sec < 3600:
-        m, s = divmod(sec, 60)
-        return f"{m}m {s:02d}s {suffix}" if m < 10 and s else f"{m}m {suffix}"
-    h, rem = divmod(sec, 3600)
-    m = rem // 60
-    return f"{h}h {m:02d}m {suffix}" if m else f"{h}h {suffix}"
 
 
 def _status_terminal_width() -> int:
@@ -999,138 +863,30 @@ def _status_terminal_width() -> int:
     return 120
 
 
-def _truncate_display(text: str, max_width: int) -> str:
-    if max_width <= 0 or _display_width(text) <= max_width:
-        return text
-    if max_width == 1:
-        return "…"
-    trimmed = text
-    while trimmed and _display_width(trimmed) + 1 > max_width:
-        trimmed = trimmed[:-1]
-    return trimmed + "…"
 
 
-def _format_compact_int(value: int) -> str:
-    n = max(0, int(value))
-    if n < 1_000:
-        return str(n)
-    if n < 100_000:
-        return f"{n / 1_000:.1f}k"
-    if n < 1_000_000:
-        return f"{round(n / 1_000)}k"
-    return f"{n / 1_000_000:.1f}M"
 
 
-def _render_rounded_table(
-    headers: list[str],
-    rows: list[list[TableCell]],
-    *,
-    aligns: list[str] | None = None,
-    indent: str = "  ",
-    max_table_width: int | None = None,
-) -> None:
-    if not rows:
-        return
-    aligns = aligns or ["l"] * len(headers)
-    display_rows = rows
-    widths = _table_widths(headers, display_rows)
-    if max_table_width is not None and len(widths) >= 2:
-        chrome = len(indent) + 4 + 3 * (len(widths) - 1)
-        total = chrome + sum(widths)
-        if total > max_table_width:
-            overflow = total - max_table_width
-            min_last = max(_display_width(headers[-1]), 12)
-            target_last = max(min_last, widths[-1] - overflow)
-            if target_last < widths[-1]:
-                display_rows = [
-                    [
-                        *row[:-1],
-                        (_truncate_display(row[-1][0], target_last), row[-1][1]),
-                    ]
-                    for row in rows
-                ]
-                widths = _table_widths(headers, display_rows)
-
-    def b(s: str) -> str:
-        return _style(s, ANSI_DIM)
-
-    def fmt_row(row: list[TableCell]) -> str:
-        cells = []
-        for (text, codes), w, align in zip(row, widths, aligns, strict=True):
-            padded = _pad_left(text, w) if align == "r" else _pad_right(text, w)
-            cells.append(_style(padded, *codes))
-        return f"{indent}{b('│ ')}" + b(" │ ").join(cells) + b(" │")
-
-    def border(left: str, mid: str, right: str) -> str:
-        return f"{indent}" + b(left + mid.join("─" * (w + 2) for w in widths) + right)
-
-    print(border("╭", "┬", "╮"))
-    print(fmt_row([(h, (ANSI_BOLD,)) for h in headers]))
-    print(border("├", "┼", "┤"))
-    for row in display_rows:
-        print(fmt_row(row))
-    print(border("╰", "┴", "╯"))
 
 
-def _sched_phase_bar(task: dict, width: int = 6) -> TableCell:
-    if not task.get("active"):
-        return ("○" + "─" * (width - 1), (ANSI_DIM,))
-    if task.get("degraded"):
-        return ("━×━×━▸", (ANSI_YELLOW,))
-    if task.get("name") in ("h2-keepalive", "keepalive-gw"):
-        return ("━◆━◆━▸", (ANSI_CYAN,))
-    ago = task.get("last_ago_sec")
-    nxt = task.get("next_in_sec")
-    if isinstance(ago, (int, float)) and isinstance(nxt, (int, float)) and (ago + nxt) > 0:
-        ratio = max(0.0, min(1.0, float(ago) / float(ago + nxt)))
-        pos = min(width - 1, max(0, int(round(ratio * (width - 1)))))
-        track = "━" * pos + "●" + "─" * (width - 1 - pos)
-        return (track, (ANSI_GREEN,))
-    return ("━━●───", (ANSI_GREEN,))
 
 
-def _strip_flag_chars(text: str) -> str:
-    return "".join(ch for ch in text if not (0x1F1E6 <= ord(ch) <= 0x1F1FF)).strip()
 
 
-def _box_cell(text: str, inner_width: int, *codes: str) -> str:
-    trimmed = text
-    while _display_width(trimmed) > inner_width and trimmed:
-        trimmed = trimmed[:-1]
-    padded = _pad_right(trimmed, inner_width)
-    return _style(padded, *codes) if codes else padded
 
 
-def _egress_delay_cell(delay: object, *, alive: object = None) -> TableCell:
-    if alive is False:
-        return ("离线", (ANSI_RED,))
-    if isinstance(delay, int):
-        state = delay_state(delay)
-        if state == "ok":
-            if delay >= 1500:
-                return (f"{delay}ms", (ANSI_RED,))
-            if delay >= 500:
-                return (f"{delay}ms", (ANSI_YELLOW,))
-            return (f"{delay}ms", (ANSI_GREEN,))
-        if state == "timeout":
-            return ("超时", (ANSI_YELLOW,))
-    return ("-", (ANSI_DIM,))
 
 
-def _egress_keepalive_cell(state: str, port: int = 7895) -> TableCell:
-    if state == "active":
-        return (f"● :{port}", (ANSI_GREEN,))
-    if state == "bypassed":
-        return ("⚠ 旁路", (ANSI_RED,))
-    if state == "stopped":
-        return ("○ 未启", (ANSI_RED,))
-    return ("-", (ANSI_DIM,))
+
+
 
 
 def _render_ai_egress_topology(
     egress_details: dict,
     gemini_summary: str,
     default_egress: dict | None = None,
+    *,
+    mixed_port: int = 7890,
 ) -> None:
     if not egress_details and not default_egress:
         return
@@ -1144,12 +900,8 @@ def _render_ai_egress_topology(
     )
     aligns = ["l", "l", "r", "l", "l", "r", "l"] if compact_egress else ["l", "l", "r", "l", "l", "r", "l", "l"]
     rows: list[list[TableCell]] = []
-    g_info_for_port = egress_details.get("AI-GEMINI") if isinstance(egress_details, dict) else None
-    h2_meta_port = (
-        int((g_info_for_port.get("h2_keepalive") or {}).get("port") or 7895)
-        if isinstance(g_info_for_port, dict)
-        else 7895
-    )
+    _h2_group, _h2_ginfo, h2_info_for_port = _find_h2_keepalive_info(egress_details)
+    h2_meta_port = int(h2_info_for_port.get("port") or 7895) if isinstance(h2_info_for_port, dict) else 7895
 
     for label, group_key in (("通用出口", "AI-MANUAL"), ("Gemini", "AI-GEMINI"), ("Claude", "AI-CLAUDE")):
         info = egress_details.get(group_key) if isinstance(egress_details, dict) else None
@@ -1260,11 +1012,8 @@ def _render_ai_egress_topology(
             max_table_width=term_w,
         )
 
-    g_info = egress_details.get("AI-GEMINI") if isinstance(egress_details, dict) else None
-    h2_info = g_info.get("h2_keepalive") if isinstance(g_info, dict) else None
-    if not isinstance(h2_info, dict):
-        return
-    if not h2_info.get("active") and not h2_info.get("stopped"):
+    h2_group, g_info, h2_info = _find_h2_keepalive_info(egress_details)
+    if not isinstance(h2_info, dict) or not isinstance(g_info, dict) or h2_group is None:
         return
 
     h2_port = int(h2_info.get("port") or 7895)
@@ -1280,7 +1029,8 @@ def _render_ai_egress_topology(
     act_sess = int(h2_info.get("active_sessions") or 0)
     act_pass = int(h2_info.get("active_passthrough") or 0)
     h2_stopped = bool(h2_info.get("stopped") or not h2_info.get("active"))
-    bypassed_groups = h2_info.get("bypassed_groups") if isinstance(h2_info.get("bypassed_groups"), dict) else {}
+    raw_bypassed = h2_info.get("bypassed_groups")
+    bypassed_groups: dict[Any, Any] = raw_bypassed if isinstance(raw_bypassed, dict) else {}
     h2_bypassed = (not h2_stopped) and bool(h2_info.get("any_bypassed") or h2_info.get("bypassed") or bypassed_groups)
     routed_target = str(h2_info.get("routed_target") or "AI-GEMINI")
     ch_routed = int(h2_info.get("channels_routed") or 0)
@@ -1338,7 +1088,7 @@ def _render_ai_egress_topology(
     degraded = h2_stopped or h2_bypassed
     arr_top = f"   {_style('HTTP', ANSI_DIM)}    "
     arr_mid = _style(" ────────▸ ", ANSI_YELLOW if degraded else ANSI_GREEN)
-    arr_bot_1 = f"   {_style(':7890', ANSI_DIM)}   "
+    arr_bot_1 = f"   {_style(f':{mixed_port}', ANSI_DIM)}   "
     arr_top_2 = f"  {_style('SOCKS5', ANSI_DIM)}   "
     arr_bot_2 = f"  {_style('IEPL   ' if is_gemini_iepl else '1X 独立', ANSI_DIM)}  "
     arr_top_3 = f"  {_style('TLS/H2', ANSI_DIM)}   "
@@ -1568,8 +1318,7 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
         warnings.append("Mihomo API 不可访问")
         recommended_actions.append("cproxy logs --lines 100")
 
-    gemini_detail = egress_details.get("AI-GEMINI")
-    h2_detail = gemini_detail.get("h2_keepalive") if isinstance(gemini_detail, dict) else None
+    _h2_gname, _h2_gdetail, h2_detail = _find_h2_keepalive_info(egress_details)
     if isinstance(h2_detail, dict):
         if h2_detail.get("stopped"):
             start_cmd = (
@@ -1737,7 +1486,12 @@ def _render_status(raw: bool, process_top: int = STATUS_PROCESS_TOP_DEFAULT, jso
     _print_section("出口与看护")
     if egress_details or default_egress:
         _render_kv([("AI 路由", ai_mode)])
-        _render_ai_egress_topology(egress_details, gemini_summary, default_egress=default_egress)
+        _render_ai_egress_topology(
+            egress_details,
+            gemini_summary,
+            default_egress=default_egress,
+            mixed_port=int(snapshot.port or 7890),
+        )
     else:
         ai_rows: list[tuple[str, str]] = [
             ("AI 路由", ai_mode),
@@ -1933,10 +1687,24 @@ def _render_doctor(json_output: bool = False) -> int:
     return 0 if report["ok"] else 1
 
 
-def _render_security_check(strict: bool) -> int:
+def _render_security_check(strict: bool, *, as_json: bool = False) -> int:
     report = validate_controller_security(default_paths())
     errors = [i for i in report.issues if i.severity == "error"]
     warnings = [i for i in report.issues if i.severity == "warning"]
+    failed = any(issue.severity == "error" or (strict and issue.severity == "warning") for issue in report.issues)
+    if as_json:
+        emit_json(
+            "security-check",
+            {
+                "errors": len(errors),
+                "warnings": len(warnings),
+                "issues": report.issues,
+                "strict": strict,
+            },
+            ok=not failed,
+            warnings=[f"{i.code}: {i.detail}" for i in warnings],
+        )
+        return 1 if failed else 0
 
     _print_section("安全体检摘要")
     if not report.issues:
@@ -2184,8 +1952,11 @@ def _format_history_time(ts_val: Any) -> str:
         return str(ts_val)
 
 
-def _render_shadow_history(paths, limit: int, raw: bool) -> int:
+def _render_shadow_history(paths, limit: int, raw: bool, *, as_json: bool = False) -> int:
     rows = load_history_rows(probe_history_file(paths), limit)
+    if as_json:
+        emit_json("shadow-history", {"limit": limit, "rows": rows})
+        return 0
     if raw:
         for item in rows:
             print(
@@ -2229,9 +2000,12 @@ def _render_shadow_history(paths, limit: int, raw: bool) -> int:
     return 0
 
 
-def _render_ai_connections(paths, raw: bool) -> int:
-    with Spinner("正在连接 Mihomo API…", delay=0.4, enabled=not raw):
+def _render_ai_connections(paths, raw: bool, *, as_json: bool = False) -> int:
+    with Spinner("正在连接 Mihomo API…", delay=0.4, enabled=not (raw or as_json)):
         connections = get_ai_connections(paths)
+    if as_json:
+        emit_json("ai-connections", {"connections": connections, "total": sum(conn.count for conn in connections)})
+        return 0
     if raw:
         for conn in connections:
             print(f"AI_CONNECTION\t{conn.host}\tcount={conn.count}\troute={conn.route}")
@@ -2468,14 +2242,6 @@ def _format_uptime(seconds: int) -> str:
 _KV_GUTTER = 4
 
 
-def _render_kv(rows: list[tuple[str, str]]) -> None:
-    """按东亚宽度对齐输出「标签  值」两列；空值行自动跳过。"""
-    visible = [(label, value) for label, value in rows if value]
-    if not visible:
-        return
-    width = max(_display_width(label) for label, _ in visible) + _KV_GUTTER
-    for label, value in visible:
-        print(f"{_pad_right(label, width)}{value}")
 
 
 def _render_kv_colon(rows: list[tuple[str, str]]) -> None:
@@ -2769,11 +2535,23 @@ def _render_traffic(
     return 0
 
 
-def _render_ipcheck(paths, *, ip: str | None, group: str | None, node: str | None, timeout: int, raw: bool) -> int:
+def _render_ipcheck(
+    paths,
+    *,
+    ip: str | None,
+    group: str | None,
+    node: str | None,
+    timeout: int,
+    raw: bool,
+    as_json: bool = False,
+) -> int:
     service = IpCheckService(paths)
     warnings: list[str] = []
-    with Spinner("正在检测出口 IP 纯净度…", enabled=not raw):
+    with Spinner("正在检测出口 IP 纯净度…", enabled=not (raw or as_json)):
         report = service.check(ip=ip, group=group, node=node, timeout=timeout, warn=warnings.append)
+    if as_json:
+        emit_json("ip-check", report, warnings=warnings)
+        return 0
     # 恢复失败等警告延迟到 Spinner 退出后再打，否则会被动画帧整行擦掉
     for warning in warnings:
         print(warning, file=sys.stderr)
@@ -2990,5 +2768,4 @@ def __getattr__(name: str) -> Any:
 
         return getattr(cli_commands, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
 

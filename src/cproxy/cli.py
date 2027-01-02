@@ -8,7 +8,6 @@ from pathlib import Path
 
 from . import __version__
 from .backend.api import APIBackend, APIUnavailableError
-from .backend.runtime import delay_state
 from .cli_commands import (
     _run_ban,
     _run_bootstrap,
@@ -24,7 +23,6 @@ from .cli_commands import (
 )
 from .cli_render import (
     _accent,
-    _print_section,
     _render_ai_connections,
     _render_ai_status,
     _render_benchmark,
@@ -49,6 +47,7 @@ from .cli_render import (
     _section_title,
     print_error,
 )
+from .cli_render_status import _print_verge_status, _print_verge_tick
 from .config import default_paths, read_config
 from .diagnostics import run_connectivity_test, test_group
 from .feedback import Spinner
@@ -94,6 +93,9 @@ def _run_speed(args: Namespace) -> int:
         if rate is None:
             print_error("错误: 采样失败")
             return 1
+        if getattr(args, "json", False):
+            emit_json("speed", {"download_bps": rate.download_bps, "upload_bps": rate.upload_bps})
+            return 0
         if args.raw:
             print(f"{rate.download_bps:.1f} {rate.upload_bps:.1f}")
         else:
@@ -137,127 +139,8 @@ def _run_speed(args: Namespace) -> int:
         return 0
 
 
-def _print_verge_tick(tick_report, *, raw: bool = False) -> None:
-    watch_rep = tick_report.watch_report
-    reb_rep = tick_report.rebalance_report
-    if raw:
-        if watch_rep:
-            for item in watch_rep.results:
-                verdict = VERDICT_LABELS.get(item.verdict, item.verdict)
-                print(f"WATCH\t{item.group}\t{verdict}\t{item.current or '-'}\t{item.target or '-'}", flush=True)
-        if reb_rep:
-            claude_part = (
-                f"\tAI-CLAUDE\t{reb_rep.claude_switched_to or '-'}"
-                if getattr(reb_rep, "claude_ordered", ())
-                else ""
-            )
-            print(
-                f"REBALANCE\tAI-MANUAL\t{reb_rep.switched_to or '-'}\t"
-                f"AI-GEMINI\t{reb_rep.gemini_switched_to or '-'}{claude_part}",
-                flush=True,
-            )
-        return
-
-    ts_label = time.strftime("%H:%M:%S", time.localtime(tick_report.timestamp))
-    if watch_rep and watch_rep.results:
-        parts: list[str] = []
-        for item in watch_rep.results:
-            verdict = VERDICT_LABELS.get(item.verdict, item.verdict)
-            seg = f"{item.group}={verdict}({item.current or '-'})"
-            if item.switched and item.target:
-                seg += f"->{item.target}"
-            parts.append(seg)
-        reaped_n = len(watch_rep.reaped_connections)
-        reap_suffix = f" · 回收闲置连接 {reaped_n}" if reaped_n else ""
-        print(f"[{ts_label}] 看护: {' | '.join(parts)}{reap_suffix}", flush=True)
-    if reb_rep:
-        sw_manual = f" -> {reb_rep.switched_to}" if reb_rep.switched_to else ""
-        sw_gemini = f" -> {reb_rep.gemini_switched_to}" if reb_rep.gemini_switched_to else ""
-        claude_ord = getattr(reb_rep, "claude_ordered", ())
-        claude_sw = getattr(reb_rep, "claude_switched_to", None)
-        claude_seg = f" | AI-CLAUDE({len(claude_ord)}){f' -> {claude_sw}' if claude_sw else ''}" if claude_ord else ""
-        print(
-            f"[{ts_label}] 重排: AI-MANUAL({len(reb_rep.ordered)}){sw_manual} | "
-            f"AI-GEMINI({len(reb_rep.gemini_ordered)}){sw_gemini}{claude_seg}",
-            flush=True,
-        )
-    for warn in tick_report.warnings:
-        print(f"[{ts_label}] 提示: {warn}", flush=True)
 
 
-def _print_verge_status(rep, *, raw: bool = False) -> None:
-    if raw:
-        print(
-            f"EFFECTIVE\t{'true' if rep.overall_effective else 'false'}\t"
-            f"controller={'ok' if rep.controller_ok else 'fail'}\t"
-            f"topology={'ok' if rep.topology_ok else 'fail'}\t"
-            f"rules={'ok' if rep.rules_ok else 'fail'}\t"
-            f"daemon={'ok' if rep.daemon_ok else 'fail'}"
-        )
-        for eg in rep.egress:
-            iepl_tag = "iepl" if eg.is_iepl else "non_iepl"
-            print(
-                f"EGRESS\t{eg.group}\t{eg.current_group}\t{eg.leaf_node}\t"
-                f"{eg.delay_ms if eg.delay_ms is not None else '-'}\t{iepl_tag}\tconns={eg.active_connections}"
-            )
-        return
-
-    configured = rep.controller_ok and rep.topology_ok and rep.rules_ok and rep.daemon_ok
-    status = "正常" if rep.overall_effective else ("降级" if configured else "未就绪")
-    print(_section_heading(f"Clash Verge 旁路控制面 · {status}"))
-    print("运行模式    Windows Sidecar（由 Clash Verge 管理内核与 TUN）")
-    print(f"控制器      {rep.controller} · mihomo {rep.kernel_version}")
-    print(f"混合端口    {rep.mixed_port}")
-
-    _print_section("AI 出口")
-    verdict_labels = {"ok": "健康", "dead": "异常", "geo_blocked": "地区受限", "missing_group": "未挂载"}
-    for eg in rep.egress:
-        if not eg.present:
-            print(f"{eg.group:<12} 未挂载")
-            continue
-        d_state = delay_state(eg.delay_ms)
-        if d_state == "ok":
-            delay_str = f"{eg.delay_ms} ms"
-        elif d_state == "timeout":
-            delay_str = "超时"
-        else:
-            delay_str = "未测速"
-        line_tag = "专线/IEPL 风险" if eg.is_iepl else "非专线独立 IP"
-        verdict_label = verdict_labels.get(eg.last_verdict, eg.last_verdict)
-        print(f"{eg.group:<12} {eg.leaf_node}")
-        print(f"{'':<12} {verdict_label} · 延迟 {delay_str} · 活跃连接 {eg.active_connections} · {line_tag}")
-        if eg.current_group != eg.leaf_node:
-            print(f"{'':<12} 路由路径 {eg.current_group} -> {eg.leaf_node}")
-
-    _print_section("调度运行")
-    daemon_status = "运行中" if rep.daemon_ok else "未运行或心跳超时"
-    pid_str = f" · PID {rep.daemon_pid}" if rep.daemon_pid else ""
-    heartbeat_str = f"{rep.heartbeat_age_sec:.1f} 秒前" if rep.heartbeat_age_sec is not None else "无记录"
-    watch_age_str = f"{rep.last_watch_age_sec:.1f} 秒前" if rep.last_watch_age_sec is not None else "无记录"
-    watch_str = "正常" if rep.watch_ok else "异常或结果过期"
-    storm_str = " · 切流风暴" if rep.switch_storm else ""
-    print(f"守护进程    {daemon_status}{pid_str} · 心跳 {heartbeat_str}")
-    print(f"最近看护    {watch_age_str} · 结果 {watch_str} · 累计 {rep.watch_runs} 次")
-    print(f"稳定度重排  累计 {rep.rebalance_runs} 次")
-    print(f"节点切流    近 10 分钟 {rep.switches_last_10m} 次 · 累计 {rep.total_switches} 次{storm_str}")
-    print(f"连接回收    累计 {rep.total_reaped_connections} 条")
-
-    _print_section("配置检查")
-    topology_str = f"已挂载 {len(rep.groups_present)}/3" if rep.topology_ok else "缺失 " + ", ".join(rep.missing_groups)
-    rules_str = "正常" if rep.rules_ok else "未挂载"
-    print(f"策略组      {topology_str}")
-    claude_rules_suffix = (
-        f" · AI-CLAUDE {rep.ai_claude_rules_count} 条" if getattr(rep, "ai_claude_rules_count", 0) > 0 else ""
-    )
-    print(
-        f"分流规则    {rules_str} · AI-MANUAL {rep.ai_manual_rules_count} 条"
-        f" · AI-GEMINI {rep.ai_gemini_rules_count} 条{claude_rules_suffix}"
-    )
-
-    if rep.remedies:
-        _print_section("建议操作")
-        for idx, item in enumerate(rep.remedies, start=1):
-            print(f"{idx}. {item}")
 
 
 def _run_verge(args: Namespace) -> int:
@@ -468,7 +351,7 @@ def _cmd_render(args: Namespace) -> int:
 def _cmd_tun(args: Namespace) -> int:
     if args.action == "status" and args.apply:
         print_error("错误: --apply 只能与 tun on/off 一起使用")
-        return 1
+        return 2
     tun_service = TunService(default_paths())
     tun_report = (
         tun_service.status() if args.action == "status"
@@ -546,8 +429,10 @@ def _cmd_switch(args: Namespace) -> int:
     synced_prefer: list[str] | None = None
     raw_target = path[-1][1] if path else ""
     raw_target_entry = snapshot.get(raw_target) if snapshot else None
+    from .ai_registry import AI_EGRESS_GROUPS
+
     if (
-        root_group in ("AI-CLAUDE", "AI-MANUAL", "AI-GEMINI")
+        root_group in AI_EGRESS_GROUPS
         and new_leaf
         and not (raw_target_entry is not None and raw_target_entry.candidates)
     ):
@@ -591,10 +476,15 @@ def _cmd_ai_rebalance(args: Namespace) -> int:
             external_only=getattr(args, "external_only", False),
         )
     except APIUnavailableError:
-        if args.raw:
+        if getattr(args, "json", False):
+            emit_json("ai-rebalance", {"skipped": True, "reason": "api_unavailable"})
+        elif args.raw:
             print("REBALANCE\tSKIPPED\tapi_unavailable")
         else:
             print("代理未运行，跳过稳定度重排")
+        return 0
+    if getattr(args, "json", False):
+        emit_json("ai-rebalance", rebalance_report)
         return 0
     if args.raw:
         claude_ord = getattr(rebalance_report, "claude_ordered", ())
@@ -646,10 +536,15 @@ def _cmd_ai_rebalance(args: Namespace) -> int:
 def _cmd_ai_watch(args: Namespace) -> int:
     watch_report = AIWatchService(default_paths()).watch(dry_run=args.dry_run)
     if not watch_report.results:
-        if args.raw:
+        if getattr(args, "json", False):
+            emit_json("ai-watch", {"skipped": True, "reason": "not_running", "results": []})
+        elif args.raw:
             print("WATCH\tSKIPPED\tnot_running")
         else:
             print("代理未运行，跳过 AI 出口看护")
+        return 0
+    if getattr(args, "json", False):
+        emit_json("ai-watch", watch_report)
         return 0
     if args.raw:
         for item in watch_report.results:
@@ -700,11 +595,24 @@ def _cmd_h2_keepalive(args: Namespace) -> int:
             listen_port=args.port,
             upstream_port=upstream_port,
         )
-        if args.raw:
+        if getattr(args, "json", False):
+            emit_json(
+                "h2-keepalive",
+                {"ready": ok, "host": "127.0.0.1", "port": args.port, "upstream_port": upstream_port},
+                ok=ok,
+            )
+        elif args.raw:
             print(f"H2_KEEPALIVE\t{'ok' if ok else 'failed'}\t127.0.0.1:{args.port}")
         else:
             print(f"H2 保活网关: {'已就绪' if ok else '启动失败'} (127.0.0.1:{args.port})")
         return 0 if ok else 1
+    if getattr(args, "json", False):
+        emit_json(
+            "h2-keepalive",
+            {"error": "foreground_server_does_not_support_json", "hint": "use --daemon --json"},
+            ok=False,
+        )
+        return 2
     asyncio.run(
         run_h2_keepalive_server(
             paths.data_dir / "tls",
@@ -719,6 +627,8 @@ def _cmd_h2_keepalive(args: Namespace) -> int:
 def _cmd_probe_like(args: Namespace) -> int:
     from .services.probe import default_group_for_profile
 
+    as_json = bool(getattr(args, "json", False))
+    show_progress = not (args.raw or as_json)
     if args.command == "probe-stable-node":
         probe_report = ProbeService(default_paths()).probe(
             group=args.group,
@@ -729,7 +639,7 @@ def _cmd_probe_like(args: Namespace) -> int:
             timeout=args.timeout,
             switch=args.switch,
             record_history=args.record_history,
-            show_progress=not args.raw,
+            show_progress=show_progress,
         )
     elif args.command == "shadow-probe":
         probe_report = ProbeService(default_paths()).probe(
@@ -741,16 +651,19 @@ def _cmd_probe_like(args: Namespace) -> int:
             timeout=args.timeout,
             switch=False,
             record_history=True,
-            show_progress=not args.raw,
+            show_progress=show_progress,
         )
     else:
         probe_report = ProbeService(default_paths()).probe(
             group=args.group or default_group_for_profile(args.profile),
             profile=args.profile,
             switch=True,
-            show_progress=not args.raw,
+            show_progress=show_progress,
         )
     output_lines, exit_code = build_probe_output(probe_report, args.raw, _section_heading)
+    if as_json:
+        emit_json(args.command, probe_report, ok=(exit_code == 0))
+        return exit_code
     print("\n".join(output_lines))
     return exit_code
 
@@ -809,7 +722,7 @@ def _dispatch_command(args: Namespace) -> int:
     if cmd == "doctor":
         return _render_doctor(args.json)
     if cmd == "security-check":
-        return _render_security_check(args.strict)
+        return _render_security_check(args.strict, as_json=bool(getattr(args, "json", False)))
     if cmd == "support-bundle":
         output_path = Path(args.output) if args.output else None
         bundle_path = build_support_bundle(default_paths(), output_path)
@@ -835,7 +748,7 @@ def _dispatch_command(args: Namespace) -> int:
     if cmd in {"probe-stable-node", "shadow-probe", "ai-use"}:
         return _cmd_probe_like(args)
     if cmd == "shadow-history":
-        return _render_shadow_history(default_paths(), args.limit, args.raw)
+        return _render_shadow_history(default_paths(), args.limit, args.raw, as_json=bool(getattr(args, "json", False)))
     if cmd == "ai-rebalance":
         return _cmd_ai_rebalance(args)
     if cmd == "ai-watch":
@@ -848,7 +761,7 @@ def _dispatch_command(args: Namespace) -> int:
             command = command[1:]
         return guard(default_paths(), profile=args.profile, command=command or None)
     if cmd == "ai-connections":
-        return _render_ai_connections(default_paths(), args.raw)
+        return _render_ai_connections(default_paths(), args.raw, as_json=bool(getattr(args, "json", False)))
     if cmd == "incident":
         return _render_incident(default_paths(), args.profile)
     if cmd == "speed":
@@ -871,6 +784,7 @@ def _dispatch_command(args: Namespace) -> int:
             node=args.node,
             timeout=args.timeout,
             raw=args.raw,
+            as_json=bool(getattr(args, "json", False)),
         )
     if cmd == "why":
         return _render_why(
@@ -896,6 +810,7 @@ def _dispatch_command(args: Namespace) -> int:
             args.pattern,
             clear_all=args.clear_all,
             apply=args.apply,
+            as_json=bool(getattr(args, "json", False)),
         )
     if cmd == "notify":
         return _run_notify(
@@ -908,7 +823,7 @@ def _dispatch_command(args: Namespace) -> int:
             as_json=args.json,
         )
     if cmd == "prompt":
-        return _run_prompt(default_paths(), fmt=args.format, raw=args.raw)
+        return _run_prompt(default_paths(), fmt=args.format, raw=args.raw, as_json=bool(getattr(args, "json", False)))
     if cmd == "rule":
         return _run_rule(
             default_paths(),
@@ -960,7 +875,7 @@ def run(argv: list[str] | None = None) -> int:
     _ensure_utf8_stdio()
     args_list = list(sys.argv[1:] if argv is None else argv)
     # `__complete` 走早短路：不进 argparse，因此不会出现在任何 help/usage/choices 里，
-    # 也省掉构建 34 个子解析器的开销（shell 每按一次 <Tab> 都会调它一次）。
+    # 也省掉构建完整子解析器树的开销（shell 每按一次 <Tab> 都会调它一次）。
     if args_list and args_list[0] == "__complete":
         from .completion import run_complete
 

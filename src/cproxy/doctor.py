@@ -97,44 +97,62 @@ def run_doctor(paths: AppPaths) -> dict:
         except Exception as exc:
             checks.append(DoctorCheck("原始配置", "失败", f"YAML 无效: {redact_text(str(exc))}", f"编辑 {source}"))
 
-    if runtime.is_file():
-        checks.append(DoctorCheck("运行配置", "正常", str(runtime)))
-    else:
-        checks.append(DoctorCheck("运行配置", "失败", f"文件不存在: {runtime}", "cproxy render"))
+    verge_mode = isinstance(source_data, dict) and source_data.get("verge-mode") is True
+    if verge_mode:
+        try:
+            from .services.verge import configured_verge_dir, discover_clash_verge_config
 
-    try:
-        snapshot = get_status(paths)
-    except Exception as exc:
-        snapshot = None
-        checks.append(
-            DoctorCheck("代理状态", "失败", f"无法读取状态: {redact_text(str(exc))}", "先修复原始配置，再执行 cproxy doctor")
-        )
-    if snapshot is not None:
-        if snapshot.running:
-            checks.append(DoctorCheck("代理进程", "正常", "运行中"))
+            v_dir = configured_verge_dir(paths) or discover_clash_verge_config().source_dir
+            v_runtime = (v_dir / "clash-verge.yaml") if v_dir is not None else None
+        except Exception:
+            v_runtime = None
+        if v_runtime is not None and v_runtime.is_file():
+            checks.append(DoctorCheck("Verge 运行配置", "正常", str(v_runtime)))
         else:
-            checks.append(DoctorCheck("代理进程", "失败", "未运行", "cproxy start"))
-        if snapshot.runtime_stale:
-            checks.append(DoctorCheck("配置时效", "失败", "运行实例未应用最新运行配置", "cproxy restart"))
-        elif snapshot.runtime_ready:
-            checks.append(DoctorCheck("配置时效", "正常", "运行实例与磁盘配置一致"))
+            checks.append(
+                DoctorCheck("Verge 运行配置", "失败", "未找到 Clash Verge 运行配置 clash-verge.yaml", "cproxy verge install")
+            )
+    else:
+        if runtime.is_file():
+            checks.append(DoctorCheck("运行配置", "正常", str(runtime)))
+        else:
+            checks.append(DoctorCheck("运行配置", "失败", f"文件不存在: {runtime}", "cproxy render"))
+
+        try:
+            snapshot = get_status(paths)
+        except Exception as exc:
+            snapshot = None
+            checks.append(
+                DoctorCheck("代理状态", "失败", f"无法读取状态: {redact_text(str(exc))}", "先修复原始配置，再执行 cproxy doctor")
+            )
+        if snapshot is not None:
+            if snapshot.running:
+                checks.append(DoctorCheck("代理进程", "正常", "运行中"))
+            else:
+                checks.append(DoctorCheck("代理进程", "失败", "未运行", "cproxy start"))
+            if snapshot.runtime_stale:
+                checks.append(DoctorCheck("配置时效", "失败", "运行实例未应用最新运行配置", "cproxy restart"))
+            elif snapshot.runtime_ready:
+                checks.append(DoctorCheck("配置时效", "正常", "运行实例与磁盘配置一致"))
 
     try:
         version = APIBackend(paths).version()
         version_text = str(version.get("version") or version.get("meta") or "可访问") if isinstance(version, dict) else "可访问"
         checks.append(DoctorCheck("Mihomo API", "正常", version_text))
     except Exception as exc:
-        checks.append(DoctorCheck("Mihomo API", "失败", redact_text(str(exc)), "cproxy logs --lines 100"))
+        hint = "启动 Clash Verge 并检查 external-controller" if verge_mode else "cproxy logs --lines 100"
+        checks.append(DoctorCheck("Mihomo API", "失败", redact_text(str(exc)), hint))
 
-    geodata = check_country_mmdb(paths)
-    checks.append(
-        DoctorCheck(
-            "GeoIP 数据",
-            "正常" if geodata.ok else "失败",
-            geodata.detail,
-            "将 country.mmdb 放入 cproxy 数据目录后执行 cproxy test" if not geodata.ok else "",
+    if not verge_mode:
+        geodata = check_country_mmdb(paths)
+        checks.append(
+            DoctorCheck(
+                "GeoIP 数据",
+                "正常" if geodata.ok else "失败",
+                geodata.detail,
+                "将 country.mmdb 放入 cproxy 数据目录后执行 cproxy test" if not geodata.ok else "",
+            )
         )
-    )
 
     sub_check = _subscription_doctor_check(paths, source_data)
     if sub_check is not None:

@@ -109,6 +109,7 @@ REGION_PATTERNS: dict[str, tuple[str, ...]] = {
 PANEL_INFO_NODE_MARKERS: tuple[str, ...] = (
     "剩余流量",
     "套餐到期",
+    "距离下次重置",
     "过期时间",
     "到期时间",
     "流量重置",
@@ -117,9 +118,13 @@ PANEL_INFO_NODE_MARKERS: tuple[str, ...] = (
     "有效期",
     "官网",
     "官網",
+    "群组",
+    "导航",
     "网址",
     "網址",
     "公告",
+    "客服",
+    "频道",
     "expire",
     "traffic",
 )

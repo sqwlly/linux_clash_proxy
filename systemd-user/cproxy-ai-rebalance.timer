@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodically rebalance AI-MANUAL stability order
+Description=Periodically rebalance AI-MANUAL / AI-GEMINI / AI-CLAUDE stability order
 
 [Timer]
 Unit=cproxy-ai-rebalance.service

@@ -15,6 +15,7 @@ from ...config import AppPaths
 from ...process import get_status
 from ...services.query import QueryService
 from ...services.speed import RateMeter, format_rate
+from ...services.traffic import format_bytes
 from ..ai_status import IDLE, exit_line_or_idle, mode_markup
 from ..widgets import coerce_worker_error, escape_markup, safe_call_from_thread
 
@@ -62,6 +63,9 @@ class DashboardScreen(Widget):
                     with Horizontal(classes="dashboard-row"):
                         yield Label("Gemini", classes="label-key")
                         yield Label("─", id="dash-ai-gemini", classes="metric-value")
+                    with Horizontal(classes="dashboard-row"):
+                        yield Label("Claude", classes="label-key")
+                        yield Label("─", id="dash-ai-claude", classes="metric-value")
                     with Horizontal(classes="dashboard-row"):
                         yield Label("备用", classes="label-key")
                         yield Label("─", id="dash-ai-standby", classes="metric-value")
@@ -127,7 +131,7 @@ class DashboardScreen(Widget):
         except (Exception, SystemExit) as exc:
             result["api_error"] = str(coerce_worker_error(exc))
         try:
-            data = service.api.request("GET", "/connections")
+            data = service.get_connections()
             if not isinstance(data, dict):
                 raise ValueError("connections 响应格式无效")
             upload = int(data.get("uploadTotal") or 0)
@@ -147,7 +151,13 @@ class DashboardScreen(Widget):
         safe_call_from_thread(self, self._apply_dashboard, result)
 
     def _reset_ai_labels(self) -> None:
-        for selector in ("#dash-ai-mode", "#dash-ai-active", "#dash-ai-gemini", "#dash-ai-standby"):
+        for selector in (
+            "#dash-ai-mode",
+            "#dash-ai-active",
+            "#dash-ai-gemini",
+            "#dash-ai-claude",
+            "#dash-ai-standby",
+        ):
             self.query_one(selector, Label).update(IDLE)
 
     def _apply_dashboard(self, result: dict) -> None:
@@ -187,7 +197,7 @@ class DashboardScreen(Widget):
                 self.query_one("#dash-download", Label).update(f"[#5eead4]↓ {format_rate(rate.download_bps)}[/]")
                 self.query_one("#dash-upload", Label).update(f"[#5eead4]↑ {format_rate(rate.upload_bps)}[/]")
             self.query_one("#dash-total", Label).update(
-                f"[#8b98aa]{self._format_bytes(traffic['upload'] + traffic['download'])}[/]"
+                f"[#8b98aa]{format_bytes(traffic['upload'] + traffic['download'])}[/]"
             )
             self.query_one("#dash-connections", Label).update(f"[#5eead4]{traffic['connections']}[/]")
         self.query_one("#dash-refresh-status", Label).update(
@@ -212,15 +222,8 @@ class DashboardScreen(Widget):
         self.query_one("#dash-ai-mode", Label).update(mode_markup(route))
         self.query_one("#dash-ai-active", Label).update(exit_line_or_idle(route.active, groups))
         self.query_one("#dash-ai-gemini", Label).update(exit_line_or_idle(route.gemini, groups))
+        self.query_one("#dash-ai-claude", Label).update(exit_line_or_idle(route.claude, groups))
         self.query_one("#dash-ai-standby", Label).update(exit_line_or_idle(route.standby, groups))
 
     def _format_bytes(self, bytes_val: int) -> str:
-        if bytes_val == 0:
-            return "0 B"
-        units = ["B", "KB", "MB", "GB", "TB"]
-        i = 0
-        val = float(bytes_val)
-        while val >= 1024 and i < len(units) - 1:
-            val /= 1024
-            i += 1
-        return f"{val:.1f} {units[i]}"
+        return format_bytes(bytes_val)

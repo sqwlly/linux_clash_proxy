@@ -411,9 +411,11 @@ class ProxiesScreen(Widget):
 
     @work(thread=True, exclusive=True, group="proxy-action")
     def _switch_node(self, group_name: str, node_name: str) -> None:
+        from ...ai_registry import AI_EGRESS_GROUPS
+
         try:
             QueryService(self.paths).switch_group(group_name, node_name)
-            if group_name in ("AI-CLAUDE", "AI-MANUAL", "AI-GEMINI"):
+            if group_name in AI_EGRESS_GROUPS:
                 try:
                     from ...services.ai_prefer import persist_manual_ai_prefer
 
@@ -426,9 +428,19 @@ class ProxiesScreen(Widget):
 
     @work(thread=True, exclusive=True, group="proxy-action")
     def _switch_path(self, path: list[tuple[str, str]]) -> None:
+        from ...ai_registry import AI_EGRESS_GROUPS
+
         group_name, node_name = path[-1]
         try:
             QueryService(self.paths).switch_path(path)
+            for p_group, p_target in path:
+                if p_group in AI_EGRESS_GROUPS:
+                    try:
+                        from ...services.ai_prefer import persist_manual_ai_prefer
+
+                        persist_manual_ai_prefer(self.paths, p_group, p_target)
+                    except Exception:
+                        pass
             safe_call_from_thread(self, self._finish_switch_node, group_name, node_name, None)
         except (Exception, SystemExit) as exc:
             safe_call_from_thread(self, self._finish_switch_node, group_name, node_name, coerce_worker_error(exc))

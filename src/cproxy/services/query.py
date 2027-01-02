@@ -328,9 +328,13 @@ class QueryService:
             base = "agy"
         return base in AI_PROCESS_NAMES
 
-    def list_connections(self) -> list[ConnectionEntry]:
+    def get_connections(self) -> dict[str, Any]:
         payload = self.api.get_connections()
-        connections = payload.get("connections", []) if isinstance(payload, dict) else []
+        return payload if isinstance(payload, dict) else {}
+
+    def list_connections(self) -> list[ConnectionEntry]:
+        payload = self.get_connections()
+        connections = payload.get("connections", [])
         if not isinstance(connections, list):
             return []
         return [self._to_connection(item) for item in connections if isinstance(item, dict)]

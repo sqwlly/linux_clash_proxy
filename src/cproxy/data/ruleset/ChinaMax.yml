@@ -93410,7 +93410,6 @@ payload:
   - DOMAIN-KEYWORD,bilibili
   - DOMAIN-KEYWORD,qiyi
   - DOMAIN-KEYWORD,hnagroup
-  - DOMAIN-KEYWORD,stripe
   - DOMAIN-KEYWORD,weibo
   - IP-CIDR,0.0.0.0/32
   - IP-CIDR,1.0.1.0/24

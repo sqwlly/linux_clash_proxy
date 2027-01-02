@@ -38,9 +38,10 @@ AI_REGION_DISPLAY = {
     AI_REGION_US: "美国",
     AI_REGION_SG: "新加坡",
 }
-AUTO_NAMES = frozenset({AI_AUTO_GROUP, "自动选择", "Auto", "故障转移"})
+AUTO_NAMES = frozenset({AI_AUTO_GROUP, "AUTO-BEST", "自动选择", "Auto", "故障转移"})
 AUTO_DISPLAY = {
     AI_AUTO_GROUP: "自动",
+    "AUTO-BEST": "跨机场优选",
     "自动选择": "自动",
     "Auto": "自动",
     "故障转移": "故障转移",

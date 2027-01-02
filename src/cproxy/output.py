@@ -288,7 +288,7 @@ def _add_command(
     - `description` 自动取自 `_COMMAND_HELP`，命令表是唯一数据源
     - **不传 `help=`**：顶层 help 的命令清单改由 epilog 统一渲染，避免列两遍
     - `-h` 文案与段落标题统一为中文（argparse 默认输出英文）
-    - `raw=True` 为该命令挂上 `--raw`；15 个子命令共用下面这一处定义
+    - `raw=True` 为该命令挂上 `--raw`；各子命令共用下面这一处定义
 
     注意 `--raw` **不能**改挂到根 parser 上：README 与脚本里一律是子命令后置写法
     （`cproxy status --raw`），提到根上后这些调用会被判成「子命令不认识 --raw」；
@@ -412,7 +412,7 @@ def build_root_parser() -> ArgumentParser:
     _add_command(subparsers, "test", json_output=True)
     _add_command(subparsers, "doctor", json_output=True)
 
-    security_parser = _add_command(subparsers, "security-check")
+    security_parser = _add_command(subparsers, "security-check", json_output=True)
     security_parser.add_argument("--strict", action="store_true", help="将告警视为失败")
 
     support_parser = _add_command(subparsers, "support-bundle")
@@ -429,7 +429,7 @@ def build_root_parser() -> ArgumentParser:
     proxy_shell_parser = _add_command(subparsers, "proxy-shell")
     proxy_shell_parser.add_argument("shell_args", nargs=REMAINDER, help="传给 shell 的参数")
 
-    probe_parser = _add_command(subparsers, "probe-stable-node", raw=True)
+    probe_parser = _add_command(subparsers, "probe-stable-node", raw=True, json_output=True)
     probe_parser.add_argument("group", nargs="?", default="AI-MANUAL", help="代理组名（默认 AI-MANUAL）")
     probe_parser.add_argument(
         "--profile", choices=PROFILE_CHOICES, default="codex", help="AI 场景（默认 codex）"
@@ -441,7 +441,7 @@ def build_root_parser() -> ArgumentParser:
     probe_parser.add_argument("--switch", action="store_true", help="推荐节点稳定且明显更优时自动切换")
     probe_parser.add_argument("--record-history", action="store_true", help="记录本次探测历史")
 
-    shadow_probe_parser = _add_command(subparsers, "shadow-probe", raw=True)
+    shadow_probe_parser = _add_command(subparsers, "shadow-probe", raw=True, json_output=True)
     shadow_probe_parser.add_argument(
         "profile", nargs="?", default="codex", choices=PROFILE_CHOICES, help="AI 场景（默认 codex）"
     )
@@ -451,10 +451,10 @@ def build_root_parser() -> ArgumentParser:
     shadow_probe_parser.add_argument("--rounds", type=int, help="探测轮数（默认取场景预设）")
     shadow_probe_parser.add_argument("--timeout", type=int, default=8000, help="单次探测超时（毫秒，默认 8000）")
 
-    shadow_history_parser = _add_command(subparsers, "shadow-history", raw=True)
+    shadow_history_parser = _add_command(subparsers, "shadow-history", raw=True, json_output=True)
     shadow_history_parser.add_argument("--limit", type=int, default=5, help="显示条数（默认 5）")
 
-    rebalance_parser = _add_command(subparsers, "ai-rebalance", raw=True)
+    rebalance_parser = _add_command(subparsers, "ai-rebalance", raw=True, json_output=True)
     rebalance_parser.add_argument("--dry-run", action="store_true", help="只探测排序，不写文件、不重渲染")
     rebalance_parser.add_argument(
         "--external-only",
@@ -462,10 +462,10 @@ def build_root_parser() -> ArgumentParser:
         help="旁路模式（如配合 Clash Verge）：只通过 API 探测与切换节点，不重渲染本地配置",
     )
 
-    watch_parser = _add_command(subparsers, "ai-watch", raw=True)
+    watch_parser = _add_command(subparsers, "ai-watch", raw=True, json_output=True)
     watch_parser.add_argument("--dry-run", action="store_true", help="只探测判定，不切换、不写状态")
 
-    keepalive_parser = _add_command(subparsers, "h2-keepalive", raw=True)
+    keepalive_parser = _add_command(subparsers, "h2-keepalive", raw=True, json_output=True)
     keepalive_parser.add_argument("--port", type=int, default=7895, help="监听端口（默认 7895）")
     keepalive_parser.add_argument(
         "--upstream-port",
@@ -481,20 +481,20 @@ def build_root_parser() -> ArgumentParser:
     )
     guard_parser.add_argument("command_args", nargs=REMAINDER, help="要注入代理执行的命令（需以 -- 分隔）")
 
-    _add_command(subparsers, "ai-connections", raw=True)
+    _add_command(subparsers, "ai-connections", raw=True, json_output=True)
 
     incident_parser = _add_command(subparsers, "incident")
     incident_parser.add_argument(
         "profile", nargs="?", default="codex", choices=PROFILE_CHOICES, help="AI 场景（默认 codex）"
     )
 
-    ai_use_parser = _add_command(subparsers, "ai-use", raw=True)
+    ai_use_parser = _add_command(subparsers, "ai-use", raw=True, json_output=True)
     ai_use_parser.add_argument(
         "profile", nargs="?", default="codex", choices=PROFILE_CHOICES, help="AI 场景（默认 codex）"
     )
     ai_use_parser.add_argument("--group", default=None, help="代理组名（默认按场景自动选择）")
 
-    speed_parser = _add_command(subparsers, "speed", raw=True)
+    speed_parser = _add_command(subparsers, "speed", raw=True, json_output=True)
     speed_parser.add_argument("--watch", action="store_true", help="持续刷新（Ctrl-C 退出）")
     speed_parser.add_argument(
         "--interval", type=float, default=2.0, help="watch 刷新间隔秒数（默认 2）"
@@ -508,9 +508,9 @@ def build_root_parser() -> ArgumentParser:
     traffic_parser.add_argument("--by", choices=TRAFFIC_DIMENSIONS, help="只展示某个维度的明细")
     traffic_parser.add_argument("--top", type=int, default=15, help="每张明细表的行数（默认 15）")
 
-    ipcheck_parser = _add_command(subparsers, "ip-check", raw=True)
+    ipcheck_parser = _add_command(subparsers, "ip-check", raw=True, json_output=True)
     ipcheck_parser.add_argument("--ip", help="检测指定 IP，而非当前代理出口")
-    ipcheck_parser.add_argument("--group", help="检测期间临时切换的分组（给了 --node 时默认 CyberGuard）")
+    ipcheck_parser.add_argument("--group", help="检测期间临时切换的分组（给了 --node 时默认自动识别主出口组）")
     ipcheck_parser.add_argument("--node", help="检测期间走该节点出口（临时切换分组，结束后自动恢复）")
     ipcheck_parser.add_argument("--timeout", type=int, default=30, help="请求超时秒数（默认 30）")
 
@@ -524,7 +524,7 @@ def build_root_parser() -> ArgumentParser:
     ban_parser.add_argument("--reason", default="", help="屏蔽原因备注（如 Claude 403、晚高峰丢包）")
     ban_parser.add_argument("--apply", action="store_true", help="立即重渲染运行配置并热重载生效")
 
-    unban_parser = _add_command(subparsers, "unban")
+    unban_parser = _add_command(subparsers, "unban", json_output=True)
     unban_parser.add_argument("pattern", nargs="?", help="要解除屏蔽的节点关键词或模式")
     unban_parser.add_argument("--all", action="store_true", dest="clear_all", help="清空全部节点屏蔽规则")
     unban_parser.add_argument("--apply", action="store_true", help="立即重渲染运行配置并热重载生效")
@@ -542,7 +542,7 @@ def build_root_parser() -> ArgumentParser:
     notify_parser.add_argument("--title", default="cproxy 测试通知", help="test 动作的通知标题")
     notify_parser.add_argument("--message", default="这是一条来自 cproxy 的连通性测试消息。", help="test 动作的通知正文")
 
-    prompt_parser = _add_command(subparsers, "prompt", raw=True)
+    prompt_parser = _add_command(subparsers, "prompt", raw=True, json_output=True)
     prompt_parser.add_argument(
         "--format",
         choices=PROMPT_FORMAT_CHOICES,

@@ -25,8 +25,8 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install package with TUI extra
-        run: python -m pip install -e ".[tui]" pytest pytest-cov ruff mypy types-PyYAML
+      - name: Install package with TUI and keepalive extras
+        run: python -m pip install -e ".[tui,keepalive]" pytest pytest-cov ruff mypy types-PyYAML
 
       - name: Lint
         if: matrix.python-version == '3.11'
@@ -44,7 +44,10 @@ jobs:
 
       - name: ShellCheck scripts
         if: matrix.python-version == '3.11'
-        run: shellcheck -S error scripts/*.sh systemd/*.sh
+        run: |
+          shopt -s nullglob
+          scripts_to_check=(scripts/*.sh systemd/*.sh systemd-user/*.sh tests/*.sh)
+          shellcheck -S error "${scripts_to_check[@]}"
 
       - name: Python tests
         run: |
@@ -110,13 +113,24 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install package with TUI extra
-        run: python -m pip install -e ".[tui]" pytest ruff mypy types-PyYAML
+      - name: Install package with TUI and keepalive extras
+        run: python -m pip install -e ".[tui,keepalive]" pytest ruff mypy types-PyYAML
 
       - name: Lint and type check on Windows
         run: |
           ruff check src/ tests/
           mypy src/
+
+      - name: PowerShell syntax check
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("scripts/windows/install-verge-task.ps1", [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
 
       - name: Clash Verge JS tests on Windows
         run: |
@@ -139,7 +153,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install audit tools
-        run: python -m pip install -e ".[tui]" pip-audit cyclonedx-bom
+        run: python -m pip install -e ".[tui,keepalive]" pip-audit cyclonedx-bom
 
       - name: Dependency vulnerabilities
         run: |

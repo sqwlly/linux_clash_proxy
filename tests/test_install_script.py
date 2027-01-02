@@ -7,10 +7,9 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="Linux bash install.sh tests")
-
 ROOT_DIR = Path(__file__).resolve().parents[1]
 SRC_DIR = ROOT_DIR / "src"
+_UNIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="Linux bash install.sh tests")
 
 
 @contextlib.contextmanager
@@ -100,6 +99,7 @@ cat > "$store"
     fake_crontab.chmod(0o755)
 
 
+@_UNIX_ONLY
 def test_install_script_prefers_pipx_and_initializes_user_layout(tmp_path: Path):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -152,7 +152,7 @@ exit 0
     assert python_log.is_file()
     log_text = pipx_log.read_text(encoding="utf-8")
     python_log_text = python_log.read_text(encoding="utf-8")
-    assert f"install --force --editable {ROOT_DIR}[tui]" in log_text
+    assert f"install --force --editable {ROOT_DIR}[keepalive,tui]" in log_text
     assert "-m cproxy.cli init" in python_log_text
     assert "-m cproxy.cli bootstrap" in python_log_text
     assert not (tmp_path / ".local" / "state" / "cproxy" / "cproxy.pid").exists()
@@ -169,6 +169,7 @@ exit 0
     assert not (tmp_path / "system-lib").exists()
 
 
+@_UNIX_ONLY
 def test_install_script_falls_back_to_user_pip_when_pipx_missing(tmp_path: Path):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -209,7 +210,7 @@ def test_install_script_falls_back_to_user_pip_when_pipx_missing(tmp_path: Path)
     assert config_file.is_file()
     assert python_log.is_file()
     log_text = python_log.read_text(encoding="utf-8")
-    assert f"-m pip install --user --editable {ROOT_DIR}[tui]" in log_text
+    assert f"-m pip install --user --editable {ROOT_DIR}[keepalive,tui]" in log_text
     assert "-m cproxy.cli init" in log_text
     assert "-m cproxy.cli bootstrap" in log_text
     assert not (tmp_path / ".local" / "state" / "cproxy" / "cproxy.pid").exists()
@@ -235,9 +236,11 @@ def _install_env(tmp_path: Path, fake_bin: Path, logrotate_dir: Path) -> dict:
     env["BINDIR"] = str(tmp_path / "system-bin")
     env["LIBDIR"] = str(tmp_path / "system-lib")
     env["CPROXY_EDITABLE"] = "0"
+    env["CPROXY_GEODATA_DOWNLOAD"] = "0"
     return env
 
 
+@_UNIX_ONLY
 def test_install_script_uses_system_wide_install_when_root(tmp_path: Path):
     """root 下必须走系统级安装，不落 --user 副本。
 
@@ -277,6 +280,7 @@ def test_install_script_uses_system_wide_install_when_root(tmp_path: Path):
     )
 
 
+@_UNIX_ONLY
 def test_root_branch_takes_precedence_over_pipx(tmp_path: Path):
     """root 下即便装了 pipx 也不该用它——pipx 同样会产生用户级副本。"""
     fake_bin = tmp_path / "bin"
@@ -308,16 +312,20 @@ def test_pyproject_declares_runtime_dependencies():
     data = tomllib.loads((ROOT_DIR / "pyproject.toml").read_text(encoding="utf-8"))
     dependencies = data["project"].get("dependencies", [])
     assert "PyYAML>=6" in dependencies
-    assert "h2>=4" in dependencies
-    assert "cryptography>=42" in dependencies
-    assert "utls>=2026.10.3" in dependencies
+    for optional_dep in ("h2>=4", "cryptography>=42", "utls>=2026.10.3"):
+        assert optional_dep not in dependencies
     for unused in ("requests>=2", "tqdm>=4", "urllib3>=2.7.0", "idna>=3.15"):
         assert unused not in dependencies
     assert "data/ruleset/*" in data["tool"]["setuptools"]["package-data"]["cproxy"]
-    assert data["project"]["optional-dependencies"]["tui"] == ["textual>=5.0"]
+    opt_deps = data["project"]["optional-dependencies"]
+    assert opt_deps["tui"] == ["textual>=5.0"]
+    assert opt_deps["keepalive"] == ["h2>=4", "cryptography>=42", "utls>=2026.10.3"]
+    assert "textual>=5.0" in opt_deps["all"]
+    assert "h2>=4" in opt_deps["all"]
     assert data["project"]["scripts"]["cproxy-tui"] == "cproxy.tui_launcher:main"
 
 
+@_UNIX_ONLY
 def test_install_script_writes_valid_logrotate_configs(tmp_path: Path):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -343,6 +351,7 @@ def test_install_script_writes_valid_logrotate_configs(tmp_path: Path):
     env["BINDIR"] = str(tmp_path / "system-bin")
     env["LIBDIR"] = str(tmp_path / "system-lib")
     env["DEFAULT_TMPDIR"] = str(tmp_path / "system-tmp")
+    env["CPROXY_GEODATA_DOWNLOAD"] = "0"
 
     result = subprocess.run(
         ["/bin/bash", str(ROOT_DIR / "scripts" / "install.sh")],
@@ -371,14 +380,6 @@ def test_install_script_writes_valid_logrotate_configs(tmp_path: Path):
         env=env,
     )
     assert cproxy_check.returncode == 0, cproxy_check.stderr
-
-
-def test_pyproject_declares_keepalive_runtime_dependencies():
-    data = tomllib.loads((ROOT_DIR / "pyproject.toml").read_text(encoding="utf-8"))
-    dependencies = data["project"].get("dependencies", [])
-    assert "h2>=4" in dependencies
-    assert "cryptography>=42" in dependencies
-    assert "utls>=2026.10.3" in dependencies
 
 
 def test_pyproject_packages_tui_stylesheet():

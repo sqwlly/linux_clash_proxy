@@ -35,7 +35,7 @@ def _isolated_paths(tmp_path) -> AppPaths:
 def _labels(screen: AIRouteScreen) -> dict[str, str]:
     return {
         key: str(screen.query_one(f"#ai-route-{key}", Label).render())
-        for key in ("mode", "active", "gemini", "standby", "chain")
+        for key in ("mode", "active", "gemini", "claude", "standby", "chain")
     }
 
 

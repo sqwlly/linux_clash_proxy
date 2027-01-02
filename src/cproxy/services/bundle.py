@@ -29,6 +29,7 @@ from ..config import (
     read_config,
 )
 from ..redaction import redact_value
+from ..security import is_private_or_loopback_host
 from ..snapshots import snapshot_file
 from .ban import BanEntry, _save_bans, load_active_bans
 from .notify import load_notify_config, save_notify_config
@@ -74,16 +75,7 @@ def _is_redacted_webhook(url: str) -> bool:
 
 
 def _is_local_or_private_host(hostname: str) -> bool:
-    import ipaddress
-
-    clean = hostname.strip().strip("[]").lower().rstrip(".")
-    if not clean or clean in {"localhost", "localhost.localdomain"} or clean.endswith(".localhost"):
-        return True
-    try:
-        ip = ipaddress.ip_address(clean)
-    except ValueError:
-        return False
-    return ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_unspecified
+    return is_private_or_loopback_host(hostname, resolve_dns=True)
 
 
 def _validate_http_url(url: str, field_name: str, *, reject_local: bool = False) -> str:

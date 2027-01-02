@@ -109,7 +109,15 @@ def test_runtime_renders_ai_claude_group_rules_anytls_and_keepalive(tmp_path: Pa
     assert "DOMAIN-SUFFIX,claude.ai,AI-CLAUDE" in rules
     assert "DOMAIN-SUFFIX,claude.com,AI-CLAUDE" in rules
     assert "DOMAIN-SUFFIX,claudeusercontent.com,AI-CLAUDE" in rules
-    ka_rule = "AND,((DOMAIN,api.anthropic.com),(NETWORK,TCP),(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN)))),AI-CLAUDE-KEEPALIVE"
+    browser_exclusions = (
+        "(OR,((PROCESS-NAME,chrome),(PROCESS-NAME,chrome.exe),(PROCESS-NAME,google-chrome),"
+        "(PROCESS-NAME,chromium),(PROCESS-NAME,msedge.exe),(PROCESS-NAME,firefox),"
+        "(PROCESS-NAME,firefox.exe),(PROCESS-NAME,brave),(PROCESS-NAME,brave.exe)))"
+    )
+    ka_rule = (
+        "AND,((DOMAIN,api.anthropic.com),(NETWORK,TCP),(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN))),"
+        f"(NOT,({browser_exclusions}))),AI-CLAUDE-KEEPALIVE"
+    )
     assert ka_rule in rules
     assert rules.index(ka_rule) < rules.index("DOMAIN-SUFFIX,anthropic.com,AI-CLAUDE")
 
@@ -474,6 +482,7 @@ def test_verge_status_and_hot_reload_surface_ai_claude(tmp_path: Path, monkeypat
 
     monkeypatch.setattr("cproxy.services.verge.APIBackend", _FakeAPI)
     monkeypatch.setattr("cproxy.services.verge._is_pid_alive", lambda _pid: True)
+    monkeypatch.setattr("cproxy.services.telemetry.is_pid_alive", lambda _pid: True)
     rep = check_verge_effectiveness(paths, now=now)
     assert rep.overall_effective is True
     assert rep.ai_claude_rules_count == 2

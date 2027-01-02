@@ -213,9 +213,14 @@ def test_render_runtime_injects_keepalive_fallback_groups_and_tcp_rules(tmp_path
         "AND,((OR,((DOMAIN,daily-cloudcode-pa.googleapis.com),(DOMAIN,aicode.googleapis.com))),"
         "(NETWORK,TCP),(NOT,((IN-TYPE,SOCKS5)))),AI-GEMINI-KEEPALIVE"
     )
+    browser_exclusions = (
+        "(OR,((PROCESS-NAME,chrome),(PROCESS-NAME,chrome.exe),(PROCESS-NAME,google-chrome),"
+        "(PROCESS-NAME,chromium),(PROCESS-NAME,msedge.exe),(PROCESS-NAME,firefox),"
+        "(PROCESS-NAME,firefox.exe),(PROCESS-NAME,brave),(PROCESS-NAME,brave.exe)))"
+    )
     manual_ka = (
         "AND,((OR,((DOMAIN,chatgpt.com),(DOMAIN,ws.chatgpt.com),(DOMAIN,api.openai.com))),(NETWORK,TCP),"
-        "(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN)))),AI-MANUAL-KEEPALIVE"
+        f"(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN))),(NOT,({browser_exclusions}))),AI-MANUAL-KEEPALIVE"
     )
     assert gemini_ka in rules
     assert manual_ka in rules
@@ -568,7 +573,7 @@ def test_reshape_match_country_groups_collisions_and_final_rule(tmp_path: Path):
     assert len(groups["Main"]["proxies"]) > 0
     # FINAL 大小写不敏感，ChinaMax / GEOIP 插在 final,Main 之前
     rules = rendered["rules"]
-    assert rules.index("RULE-SET,ChinaMax,DIRECT") < rules.index("final,Main")
+    assert rules.index("RULE-SET,ChinaMax,DIRECT,no-resolve") < rules.index("final,Main")
     assert rules.index("GEOIP,CN,DIRECT,no-resolve") < rules.index("final,Main")
 
 

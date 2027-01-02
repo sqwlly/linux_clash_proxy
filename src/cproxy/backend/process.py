@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 from ..config import (
     AppPaths,
+    advisory_file_lock,
     atomic_write_text,
     config_file,
     log_file,
@@ -206,15 +207,57 @@ class ProcessBackend:
             return False
 
         if os.name == "nt":
-            # Windows 无 /proc/{pid}/cmdline：确认进程存活且归属元数据匹配即可；
-            # 若能通过 PowerShell/Win32 查到进程命令行则附加校验可执行名。
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+                kernel32.OpenProcess.restype = wintypes.HANDLE
+                kernel32.QueryFullProcessImageNameW.argtypes = [
+                    wintypes.HANDLE,
+                    wintypes.DWORD,
+                    wintypes.LPWSTR,
+                    ctypes.POINTER(wintypes.DWORD),
+                ]
+                kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+                kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+                kernel32.CloseHandle.restype = wintypes.BOOL
+                handle = kernel32.OpenProcess(0x1000, False, pid)
+                if not handle:
+                    return ctypes.get_last_error() == 5
+                try:
+                    size = wintypes.DWORD(32768)
+                    buf = ctypes.create_unicode_buffer(size.value)
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                        actual_name = Path(buf.value).name.lower().removesuffix(".exe")
+                        expected_name = Path(owner.program).name.lower().removesuffix(".exe")
+                        return bool(expected_name) and (expected_name in actual_name or actual_name == expected_name)
+                finally:
+                    kernel32.CloseHandle(handle)
+            except Exception:
+                return False
             return True
 
         cmdline_path = Path(f"/proc/{pid}/cmdline")
         try:
             cmdline = cmdline_path.read_text(encoding="utf-8", errors="replace").replace("\x00", " ")
         except OSError:
-            return False
+            if Path("/proc").is_dir():
+                return False
+            try:
+                proc = subprocess.run(
+                    ["ps", "-p", str(pid), "-o", "command="],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                cmdline = (proc.stdout or "").strip() if proc.returncode == 0 else ""
+            except Exception:
+                return False
+            if not cmdline:
+                return False
 
         return Path(owner.program).name in cmdline and owner.runtime in cmdline
 
@@ -284,6 +327,18 @@ class ProcessBackend:
                     f"{SYSTEMD_SERVICE_NAME}；若是其它 mihomo，手工停掉后再启动"
                 )
 
+    def _open_log_handle(self):
+        target = log_file(self.paths)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            return os.fdopen(fd, "a", encoding="utf-8")
+        return target.open("a", encoding="utf-8")
+
     def start(self) -> int:
         self.paths.state_dir.mkdir(parents=True, exist_ok=True)
         self.paths.data_dir.mkdir(parents=True, exist_ok=True)
@@ -297,22 +352,37 @@ class ProcessBackend:
         if not runtime.exists():
             raise FileNotFoundError(f"runtime config not found: {runtime}")
 
-        if not self._acquire_lock():
-            raise RuntimeError("错误: 另一个启动进程正在进行中，请稍候...")
+        try:
+            lock_cm = advisory_file_lock(self._lock_path(), nonblocking=True)
+            lock_cm.__enter__()
+        except BlockingIOError:
+            raise RuntimeError("错误: 另一个启动进程正在进行中，请稍候...") from None
 
         try:
             self._ensure_no_foreign_instance()
 
-            with log_file(self.paths).open("a", encoding="utf-8") as log_handle:
+            with self._open_log_handle() as log_handle:
                 program = self._program_path()
                 cmd = [program, "-f", str(runtime), "-d", str(self.paths.data_dir)]
                 if os.name == "nt":
                     cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
                         subprocess, "DETACHED_PROCESS", 0
                     )
-                    process = subprocess.Popen(cmd, stdout=log_handle, stderr=log_handle, creationflags=cflags)
+                    process = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_handle,
+                        stderr=log_handle,
+                        creationflags=cflags,
+                    )
                 else:
-                    process = subprocess.Popen(cmd, stdout=log_handle, stderr=log_handle, start_new_session=True)
+                    process = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log_handle,
+                        stderr=log_handle,
+                        start_new_session=True,
+                    )
 
             atomic_write_text(pid_file(self.paths), f"{process.pid}\n", mode=0o600)
             # 记下启动时加载的 runtime 内容指纹，供 status 判断运行实例是否已落后
@@ -325,45 +395,51 @@ class ProcessBackend:
                 )
             )
             time.sleep(0.1)
-            if not self._is_pid_running(process.pid):
+            # 先 poll() 回收直接子进程，避免 Linux 上闪退的僵尸进程仍让 os.kill(pid, 0) 返回存活
+            if process.poll() is not None or not self._is_pid_running(process.pid):
                 self._cleanup_process_state()
                 raise RuntimeError("process exited immediately")
             return process.pid
         finally:
-            self._release_lock()
+            lock_cm.__exit__(None, None, None)
 
     def stop(self) -> bool:
-        pid = self._read_pid()
-        if not self._is_pid_running(pid):
-            self._cleanup_process_state()
-            return False
-
-        if not self._is_owned_process(pid):
-            raise ProcessOwnershipError("错误: 当前 PID 文件指向的进程不属于 cproxy 管理的进程")
-
-        assert pid is not None
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            self._cleanup_process_state()
-            return True
-        for _ in range(20):
+        with advisory_file_lock(self._lock_path(), timeout=5.0):
+            pid = self._read_pid()
             if not self._is_pid_running(pid):
                 self._cleanup_process_state()
-                return True
-            time.sleep(0.1)
-        try:
-            kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
-            os.kill(pid, kill_sig)
-        except ProcessLookupError:
-            self._cleanup_process_state()
-            return True
-        for _ in range(10):
-            if not self._is_pid_running(pid):
-                break
-            time.sleep(0.05)
-        self._cleanup_process_state()
-        return True
+                return False
+
+            if not self._is_owned_process(pid):
+                raise ProcessOwnershipError("错误: 当前 PID 文件指向的进程不属于 cproxy 管理的进程")
+
+            assert pid is not None
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, OSError):
+                if not self._is_pid_running(pid):
+                    self._cleanup_process_state()
+                    return True
+                raise
+            for _ in range(20):
+                if not self._is_pid_running(pid):
+                    self._cleanup_process_state()
+                    return True
+                time.sleep(0.1)
+            try:
+                kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+                os.kill(pid, kill_sig)
+            except (ProcessLookupError, OSError):
+                if not self._is_pid_running(pid):
+                    self._cleanup_process_state()
+                    return True
+                raise
+            for _ in range(10):
+                if not self._is_pid_running(pid):
+                    self._cleanup_process_state()
+                    return True
+                time.sleep(0.05)
+            raise RuntimeError(f"错误: 无法在超时内终止进程 PID {pid}，请检查权限或手动结束")
 
     def restart(self) -> int:
         """重启代理进程。

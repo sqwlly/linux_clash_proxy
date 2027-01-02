@@ -15,11 +15,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from ..ai_registry import AI_KEEPALIVE_GROUP_BY_EGRESS
 from ..backend.api import APIBackend, APIUnavailableError
 from ..backend.models import ProxyGroup
 from ..backend.runtime import SPECIAL_POLICY_LEAVES, RuntimeBackend
 from ..config import AppPaths, config_file, load_yaml_file, runtime_file
 from .ops import _process_basename
+
+_EGRESS_GROUP_BY_KEEPALIVE = {v: k for k, v in AI_KEEPALIVE_GROUP_BY_EGRESS.items()}
 
 
 def _strip_port(hostport: str) -> str:
@@ -157,7 +160,11 @@ def _resolve_ruleset_path(
     for base_dir in ruleset_base_dirs:
         if base_dir not in base_dirs:
             base_dirs.append(base_dir)
-    allowed_ruleset_dirs = [(base / "ruleset").resolve() for base in base_dirs]
+    allowed_ruleset_dirs = [
+        (base / sub).resolve()
+        for base in base_dirs
+        for sub in ("ruleset", "rules", "providers")
+    ]
     candidates: list[Path] = []
     if isinstance(provider_cfg, dict):
         raw_path = str(provider_cfg.get("path") or "").strip()
@@ -167,8 +174,9 @@ def _resolve_ruleset_path(
                 for base in base_dirs:
                     candidates.append(base / rel)
     for base in base_dirs:
-        candidates.append(base / "ruleset" / f"{name}.yaml")
-        candidates.append(base / "ruleset" / f"{name}.yml")
+        for sub in ("ruleset", "rules", "providers"):
+            for ext in (".yaml", ".yml", ".txt", ".list"):
+                candidates.append(base / sub / f"{name}{ext}")
     for candidate in candidates:
         try:
             resolved = candidate.resolve()
@@ -216,16 +224,96 @@ def _strip_condition_parens(condition: str) -> str:
     return value
 
 
+@functools.lru_cache(maxsize=32)
+def _parse_ruleset_entries_cached(path_str: str, mtime_ns: int, size: int) -> tuple[str, ...]:
+    """按行解析 YAML payload 列表或纯文本规则集，避免对 3MB ChinaMax.yml 做完整 YAML 反序列化。"""
+    _ = (mtime_ns, size)
+    entries: list[str] = []
+    in_payload = False
+    has_yaml_payload = False
+    try:
+        with Path(path_str).open("r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped.startswith("payload:"):
+                    has_yaml_payload = True
+                    in_payload = True
+                    continue
+                if in_payload:
+                    if stripped.startswith("-"):
+                        val = stripped[1:].strip().strip("'\"")
+                        if val:
+                            entries.append(val)
+                    elif not raw_line[0].isspace():
+                        in_payload = False
+                elif not has_yaml_payload:
+                    if stripped.startswith("-"):
+                        val = stripped[1:].strip().strip("'\"")
+                        if val:
+                            entries.append(val)
+                    elif ":" not in stripped or "," in stripped:
+                        entries.append(stripped.strip("'\""))
+    except OSError:
+        return ()
+    return tuple(entries)
+
+
+def _load_ruleset_entries(ruleset_path: Path) -> tuple[str, ...]:
+    try:
+        st = ruleset_path.stat()
+    except OSError:
+        return ()
+    return _parse_ruleset_entries_cached(str(ruleset_path), st.st_mtime_ns, st.st_size)
+
+
+@functools.lru_cache(maxsize=32)
+def _parse_ruleset_index_cached(
+    path_str: str,
+    mtime_ns: int,
+    size: int,
+) -> tuple[frozenset[str], frozenset[str], tuple[str, ...], tuple[Any, ...], tuple[str, ...]]:
+    entries = _parse_ruleset_entries_cached(path_str, mtime_ns, size)
+    exact: set[str] = set()
+    suffixes: set[str] = set()
+    keywords: list[str] = []
+    networks: list[Any] = []
+    other_rules: list[str] = []
+    for entry in entries:
+        parts = entry.split(",")
+        if len(parts) < 2:
+            other_rules.append(entry)
+            continue
+        rtype = parts[0].strip().upper()
+        val = parts[1].strip()
+        if rtype == "DOMAIN":
+            exact.add(val.lower())
+        elif rtype == "DOMAIN-SUFFIX":
+            suffixes.add(val.lower().lstrip("."))
+        elif rtype == "DOMAIN-KEYWORD":
+            keywords.append(val.lower())
+        elif rtype in {"IP-CIDR", "IP-CIDR6"}:
+            try:
+                networks.append(ipaddress.ip_network(val, strict=False))
+            except ValueError:
+                continue
+        else:
+            other_rules.append(entry)
+    return frozenset(exact), frozenset(suffixes), tuple(keywords), tuple(networks), tuple(other_rules)
+
+
 def _match_ruleset(
     paths: AppPaths,
     provider_name: str,
     host: str,
     ip_obj: Any,
     *,
+    process: str | None = None,
     ruleset_base_dirs: tuple[Path, ...] = (),
     rule_providers: dict[str, Any] | None = None,
 ) -> bool:
-    """尝试在本地 ruleset 文件（支持 classical / domain / ipcidr）中匹配域名或 IP。"""
+    """尝试在本地 ruleset 文件（支持 classical / domain / ipcidr 及纯文本）中匹配域名、IP 或进程。"""
     provider_cfg = (
         rule_providers.get(provider_name)
         if isinstance(rule_providers, dict) and isinstance(rule_providers.get(provider_name), dict)
@@ -240,40 +328,57 @@ def _match_ruleset(
     if ruleset_path is None:
         return False
     try:
-        data = load_yaml_file(ruleset_path)
-    except Exception:
-        return False
-    payload = data.get("payload") if isinstance(data, dict) else None
-    if not isinstance(payload, list):
+        st = ruleset_path.stat()
+    except OSError:
         return False
     behavior = str((provider_cfg or {}).get("behavior") or "classical").strip().lower()
-    for entry in payload:
-        if not isinstance(entry, str):
-            continue
-        cleaned = entry.strip()
-        if not cleaned:
-            continue
-        if behavior == "domain":
+    if behavior == "domain":
+        for cleaned in _parse_ruleset_entries_cached(str(ruleset_path), st.st_mtime_ns, st.st_size):
             if _match_domain_pattern(cleaned, host):
                 return True
-        elif behavior == "ipcidr":
-            if ip_obj is not None:
-                try:
-                    if ip_obj in ipaddress.ip_network(cleaned, strict=False):
-                        return True
-                except ValueError:
-                    continue
-        else:
-            if _rule_matches_target(
-                cleaned,
-                host,
-                ip_obj,
-                process=None,
-                paths=None,
-                ruleset_base_dirs=ruleset_base_dirs,
-                rule_providers=rule_providers,
-            ):
+        return False
+    if behavior == "ipcidr":
+        if ip_obj is None:
+            return False
+        for cleaned in _parse_ruleset_entries_cached(str(ruleset_path), st.st_mtime_ns, st.st_size):
+            try:
+                if ip_obj in ipaddress.ip_network(cleaned, strict=False):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    exact, suffixes, keywords, networks, other_rules = _parse_ruleset_index_cached(
+        str(ruleset_path), st.st_mtime_ns, st.st_size
+    )
+    if ip_obj is None:
+        if host in exact:
+            return True
+        cand = host
+        while True:
+            if cand in suffixes:
                 return True
+            dot = cand.find(".")
+            if dot < 0:
+                break
+            cand = cand[dot + 1 :]
+        if any(kw in host for kw in keywords):
+            return True
+    else:
+        for net in networks:
+            if ip_obj in net:
+                return True
+    for entry in other_rules:
+        if _rule_matches_target(
+            entry,
+            host,
+            ip_obj,
+            process=process,
+            paths=None,
+            ruleset_base_dirs=ruleset_base_dirs,
+            rule_providers=rule_providers,
+        ):
+            return True
     return False
 
 
@@ -349,38 +454,27 @@ def _logical_condition_matches(
 
 
 @functools.lru_cache(maxsize=1)
-def _load_bundled_chinamax_domains() -> tuple[frozenset[str], frozenset[str]]:
-    """按行解析内置 ChinaMax.yml，返回 `(exact_domains, suffix_domains)` 供 `GEOSITE,cn` 匹配。"""
+def _load_bundled_chinamax_index() -> tuple[frozenset[str], frozenset[str], tuple[str, ...], tuple[Any, ...]]:
+    """按行解析内置 ChinaMax.yml，返回 `(exact, suffixes, keywords, ip_networks)`。"""
     chinamax_path = Path(__file__).resolve().parents[1] / "data" / "ruleset" / "ChinaMax.yml"
-    exact: set[str] = set()
-    suffixes: set[str] = set()
     try:
-        with chinamax_path.open("r", encoding="utf-8") as fh:
-            for raw_line in fh:
-                line = raw_line.strip()
-                if not line.startswith("-"):
-                    continue
-                entry = line[1:].strip().strip("'\"")
-                if not entry:
-                    continue
-                parts = entry.split(",")
-                if len(parts) < 2:
-                    continue
-                rtype = parts[0].strip().upper()
-                val = parts[1].strip().lower().lstrip(".")
-                if not val:
-                    continue
-                if rtype == "DOMAIN":
-                    exact.add(val)
-                elif rtype == "DOMAIN-SUFFIX":
-                    suffixes.add(val)
+        st = chinamax_path.stat()
     except OSError:
-        return frozenset(), frozenset()
-    return frozenset(exact), frozenset(suffixes)
+        return frozenset(), frozenset(), (), ()
+    exact, suffixes, keywords, networks, _other = _parse_ruleset_index_cached(
+        str(chinamax_path), st.st_mtime_ns, st.st_size
+    )
+    return exact, suffixes, keywords, networks
+
+
+def _load_bundled_chinamax_domains() -> tuple[frozenset[str], frozenset[str]]:
+    """兼容旧调用签名，返回 `(exact_domains, suffix_domains)`。"""
+    exact, suffixes, _keywords, _networks = _load_bundled_chinamax_index()
+    return exact, suffixes
 
 
 def _matches_chinamax_domain(host: str) -> bool:
-    exact, suffixes = _load_bundled_chinamax_domains()
+    exact, suffixes, keywords, _networks = _load_bundled_chinamax_index()
     if host in exact:
         return True
     candidate = host
@@ -389,8 +483,14 @@ def _matches_chinamax_domain(host: str) -> bool:
             return True
         dot = candidate.find(".")
         if dot < 0:
-            return False
+            break
         candidate = candidate[dot + 1 :]
+    return any(kw in host for kw in keywords)
+
+
+def _matches_chinamax_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    _exact, _suffixes, _keywords, networks = _load_bundled_chinamax_index()
+    return any(ip_obj in net for net in networks)
 
 
 def _rule_matches_target(
@@ -407,7 +507,7 @@ def _rule_matches_target(
     if not parts:
         return False
     rtype = parts[0].upper()
-    if rtype == "MATCH":
+    if rtype in {"MATCH", "FINAL"}:
         return True
     if rtype in {"AND", "OR", "NOT"}:
         conditions = parts[1:-1]
@@ -483,14 +583,23 @@ def _rule_matches_target(
             pattern,
             host,
             ip_obj,
+            process=process,
             ruleset_base_dirs=ruleset_base_dirs,
             rule_providers=rule_providers,
         )
     if rtype == "GEOSITE" and pattern_lower == "cn":
         return ip_obj is None and (host.endswith(".cn") or _matches_chinamax_domain(host))
-    if rtype == "GEOIP" and pattern.upper() == "CN":
-        if host.endswith(".cn"):
-            return True
+    if rtype == "GEOIP":
+        modifiers = {p.lower() for p in parts[3:]}
+        if ip_obj is None and "no-resolve" in modifiers:
+            return False
+        geo_code = pattern.upper()
+        if geo_code == "LAN":
+            return ip_obj is not None and (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local)
+        if geo_code == "CN":
+            if ip_obj is not None:
+                return _matches_chinamax_ip(ip_obj)
+            return host.endswith(".cn")
     return False
 
 
@@ -499,7 +608,7 @@ def _rule_target_group(rule: str) -> str:
     if not parts:
         return "DIRECT"
     rtype = parts[0].upper()
-    if rtype == "MATCH":
+    if rtype in {"MATCH", "FINAL"}:
         return parts[1] if len(parts) >= 2 and parts[1] else "DIRECT"
     if rtype in {"AND", "OR", "NOT"}:
         return parts[-1] if len(parts) >= 3 and parts[-1] else "DIRECT"
@@ -531,6 +640,23 @@ def _resolve_chain(
         curr = nxt
 
     leaf = chain[-1]
+    if leaf == "H2-KEEPALIVE" and policy_group in _EGRESS_GROUP_BY_KEEPALIVE:
+        backing_group = _EGRESS_GROUP_BY_KEEPALIVE[policy_group]
+        if backing_group in groups and backing_group not in seen:
+            chain.append(backing_group)
+            seen.add(backing_group)
+            curr = backing_group
+            while len(chain) <= 12:
+                grp = groups.get(curr)
+                if grp is None or not grp.candidates:
+                    break
+                nxt = str(grp.current or "").strip()
+                if not nxt or nxt == "-" or nxt in seen:
+                    break
+                chain.append(nxt)
+                seen.add(nxt)
+                curr = nxt
+            leaf = chain[-1]
     leaf_entry = groups.get(leaf)
     delay = leaf_entry.delay if leaf_entry is not None else None
     alive = leaf_entry.alive if leaf_entry is not None else None
@@ -616,9 +742,9 @@ def explain_route(
         sidecar_config = {}
     if isinstance(sidecar_config, dict) and sidecar_config.get("verge-mode") is True:
         try:
-            from .verge import discover_clash_verge_config
+            from .verge import configured_verge_dir, discover_clash_verge_config
 
-            verge_dir = discover_clash_verge_config().source_dir
+            verge_dir = configured_verge_dir(paths) or discover_clash_verge_config().source_dir
             verge_runtime = verge_dir / "clash-verge.yaml" if verge_dir is not None else None
             if verge_runtime is not None and verge_runtime.is_file():
                 source_file = verge_runtime
@@ -651,7 +777,7 @@ def explain_route(
     effective_process = process
     if not effective_process and active_conns:
         for conn in active_conns:
-            if conn.process and conn.process != "-":
+            if conn.destination == host and conn.process and conn.process != "-":
                 effective_process = conn.process
                 break
 

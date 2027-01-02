@@ -58,10 +58,19 @@ def get_local_proxy_socket_idle_ms(mixed_port: int = 7890) -> dict[str, Any]:
         elif pending_port is not None:
             m_snd = _SS_LASTSND_RE.search(line)
             m_rcv = _SS_LASTRCV_RE.search(line)
-            if m_snd is not None and m_rcv is not None:
+            # Linux iproute2 `ss` 在 tcpi_last_data_sent/recv == 0ms 时会省略 lastsnd/lastrcv 字段，
+            # 不能因此丢弃最活跃上传/推流 socket 的内核 Recv-Q / Send-Q 保护。
+            has_tcp_info = (
+                m_snd is not None
+                or m_rcv is not None
+                or pending_queues != (0, 0)
+                or "bytes_sent:" in line
+                or "bytes_received:" in line
+            )
+            if has_tcp_info:
                 idle_map[pending_port] = (
-                    int(m_snd.group(1)),
-                    int(m_rcv.group(1)),
+                    int(m_snd.group(1)) if m_snd is not None else 0,
+                    int(m_rcv.group(1)) if m_rcv is not None else 0,
                     pending_queues[0],
                     pending_queues[1],
                 )

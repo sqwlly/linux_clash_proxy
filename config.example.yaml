@@ -25,7 +25,7 @@ output-icons: true
 # subscriptions:
 #   - name: BackupAirport
 #     url: https://backup.example.com/sub
-#     groups: [PROXY]
+#     attach-to: PROXY
 # refresh-groups: [AI-MANUAL, AI-GEMINI, AI-CLAUDE]
 
 # AI 出口偏好（可填完整节点名或地区码如 US / JP / SG / TW / KR / GB / DE）
@@ -50,8 +50,12 @@ output-icons: true
 #   device: cproxy-tun
 #   auto-route: true
 
+# 可选策略开关
+# block-google-clearcut: true
+# verge-game-direct: false
+
 # 主动告警通知（也可通过 `cproxy notify set --webhook <URL>` 管理）
-# notify-webhook-url: ''
+# notify-webhook: ''
 # notify-desktop: false
 
 profile:
@@ -144,14 +148,16 @@ proxy-groups:
 
 rule-providers:
   ChinaMax:
-    type: http
+    type: file
     behavior: classical
-    url: https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/ChinaMax/ChinaMax_Classical.yaml
-    interval: 86400
     path: ./ruleset/ChinaMax.yml
+    # 如需改为远程自动更新，可改用:
+    # type: http
+    # url: https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/ChinaMax/ChinaMax_Classical.yaml
+    # interval: 86400
 
 rules:
-  - RULE-SET,ChinaMax,DIRECT
+  - RULE-SET,ChinaMax,DIRECT,no-resolve
   - DOMAIN,local.adguard.org,DIRECT
   - DOMAIN-SUFFIX,local,DIRECT
   - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve

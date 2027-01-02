@@ -17,8 +17,9 @@ from ..backend.api import APIBackend, APIRequestError, APIUnavailableError
 from ..backend.models import GroupCheckReport
 from ..backend.process import ProcessBackend
 from ..backend.runtime import TEST_URL, RuntimeBackend
-from ..config import AppPaths, atomic_write_text, config_file, read_config, runtime_file
+from ..config import AppPaths, advisory_file_lock, atomic_write_text, config_file, read_config, runtime_file
 from ..redaction import redact_text
+from ..security import is_private_or_loopback_host
 from ..snapshots import list_snapshots, restore_snapshot, snapshot_file
 from .diagnostics import DiagnosticsService
 from .nodelist import (
@@ -54,6 +55,18 @@ SUBSCRIPTION_STRIP_KEYS = {
     "external-ui",
     "external-ui-name",
     "external-ui-url",
+    "external-doh-server",
+    "hosts",
+    "tun",
+    "socks-port",
+    "http-port",
+    "redir-port",
+    "tproxy-port",
+    "interface-name",
+    "routing-mark",
+    "ebpf",
+    "sniffer",
+    "experimental",
     "tls",
     "secret",
     "secret-file",
@@ -88,7 +101,6 @@ SUBSCRIPTION_STRIP_KEYS = {
 
 # 本地优先键：本地配置已存在时保留本地值；本地缺失时接受订阅提供的值
 LOCAL_PREFERRED_KEYS = {
-    "tun",
     "dns",
     "mixed-port",
     "port",
@@ -231,7 +243,7 @@ def _is_dedupe_artifact(name: str, merged_names: set[str]) -> bool:
 
 
 def _proxy_credential(proxy: dict) -> str:
-    for key in ("uuid", "password"):
+    for key in ("uuid", "password", "private-key", "auth-str", "psk"):
         val = proxy.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -430,17 +442,58 @@ def _preserve_local_extra_proxies(merged: dict, existing: dict) -> None:
         group["proxies"] = group_members
 
 
-def _is_private_or_loopback_host(host: str) -> bool:
-    import ipaddress
+def _is_private_or_loopback_host(host: str, *, resolve_dns: bool = False) -> bool:
+    return is_private_or_loopback_host(host, resolve_dns=resolve_dns)
 
-    clean = host.strip().strip("[]").lower().rstrip(".")
-    if not clean or clean in {"localhost", "localhost.localdomain"} or clean.endswith(".localhost"):
-        return True
-    try:
-        ip = ipaddress.ip_address(clean)
-    except ValueError:
+
+def _is_safe_provider_path(raw_path: str, allowed_prefixes: tuple[str, ...]) -> bool:
+    cleaned = str(raw_path or "").strip()
+    if not cleaned or "\\" in cleaned or "\x00" in cleaned:
         return False
-    return ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_unspecified
+    if cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+        return False
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        return False
+    normalized = "/".join(parts)
+    return any(normalized.startswith(f"{pfx}/") for pfx in allowed_prefixes)
+
+
+def _sanitize_subscription_providers(merged: dict, existing: dict) -> None:
+    """剔除订阅中可能覆写 data_dir 敏感文件（如 tls/ 或 runtime.yaml）或触发 SSRF 的 provider。"""
+    for section, allowed_prefixes in (
+        ("rule-providers", ("ruleset",)),
+        ("proxy-providers", ("providers", "ruleset")),
+    ):
+        incoming_map = merged.get(section)
+        if not isinstance(incoming_map, dict):
+            continue
+        raw_existing = existing.get(section)
+        existing_map: dict[Any, Any] = raw_existing if isinstance(raw_existing, dict) else {}
+        safe_map: dict[str, Any] = {}
+        for name, cfg in incoming_map.items():
+            if not isinstance(cfg, dict):
+                continue
+            # 保留本地既有定义不被远程覆盖
+            if name in existing_map:
+                safe_map[name] = existing_map[name]
+                continue
+            raw_path = cfg.get("path")
+            if raw_path is not None and str(raw_path).strip():
+                if not _is_safe_provider_path(str(raw_path), allowed_prefixes):
+                    continue
+            ptype = str(cfg.get("type") or "").strip().lower()
+            if ptype == "http":
+                purl = str(cfg.get("url") or "").strip()
+                parsed = urlparse(purl)
+                if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+                    continue
+                if is_private_or_loopback_host(parsed.hostname, resolve_dns=True):
+                    continue
+            safe_map[name] = cfg
+        merged[section] = safe_map
 
 
 class _SafeSubscriptionRedirectHandler(HTTPRedirectHandler):
@@ -454,7 +507,7 @@ class _SafeSubscriptionRedirectHandler(HTTPRedirectHandler):
         parsed = urlparse(newurl)
         if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
             raise ValueError(f"错误: 订阅重定向目标协议非法: {redact_text(newurl)}")
-        if not self._allow_local and _is_private_or_loopback_host(parsed.hostname):
+        if not self._allow_local and _is_private_or_loopback_host(parsed.hostname, resolve_dns=True):
             raise ValueError(f"错误: 拒绝订阅重定向至本机/内网地址: {redact_text(newurl)}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -630,106 +683,108 @@ def update_source_from_subscription(paths: AppPaths, url: str, timeout: int = SU
         raise RuntimeError("错误: 订阅未返回任何节点")
     record_subscription_info(paths, MAIN_SUBSCRIPTION_KEY, userinfo, data.get("proxies"))
 
-    path = config_file(paths)
-    existing = read_config(paths)
-    if isinstance(data.get("proxy-groups"), list):
-        # 完整配置订阅：订阅数据先剔除安全相关键；本地已存在的值（含安全键与
-        # 本地优先键）一律保留。区别仅在于本地缺失时：安全键保持缺失，本地优先键接受订阅值。
-        merged = {key: value for key, value in data.items() if key not in SUBSCRIPTION_STRIP_KEYS}
-        for key in SUBSCRIPTION_STRIP_KEYS | LOCAL_PREFERRED_KEYS:
-            if key in existing:
-                merged[key] = existing[key]
-        # 先对新订阅自身去重（生成 `#2`），再比对本地附加节点，避免上一轮落盘的 `#2`
-        # 被误判成用户自建节点保留下来，进而滚雪球产生 `#2_`、`#2__`
-        _dedupe_proxy_names(merged)
-        _preserve_local_extra_proxies(merged, existing)
-    else:
-        # nodelist 型订阅只提供 proxies：以本地配置为基础，仅替换主订阅旧节点并沿用
-        # 本地分组模板重建成员，保留附加订阅节点/自建节点与 dns/mode/rules 等其余本地键，
-        # 避免 config.yaml 丢失 proxy-groups/rules/dns 导致 render/校验失败。
-        local_proxies = [
-            proxy for proxy in existing.get("proxies") or [] if isinstance(proxy, dict) and proxy.get("name")
-        ]
-        local_names = {str(proxy["name"]) for proxy in local_proxies}
-        extra_sub_prefixes = _detect_extra_sub_prefixes(existing, set(), local_names)
-        local_main_proxies = [
-            proxy
-            for proxy in local_proxies
-            if not any(str(proxy["name"]) == pfx or str(proxy["name"]).startswith(f"{pfx} ") for pfx in extra_sub_prefixes)
-        ]
-        new_proxies = [
-            proxy for proxy in data.get("proxies") or [] if isinstance(proxy, dict) and proxy.get("name")
-        ]
-        new_node_names = [str(proxy["name"]) for proxy in new_proxies]
-        if not new_node_names:
-            # 订阅未返回任何节点：直接落盘会把 url-test/fallback 组重建成
-            # 空成员（非法配置），宁可失败交给上层回滚，也不产出坏 config。
-            raise ValueError("nodelist 订阅未返回任何节点，已跳过合并")
-        new_creds = {cred for proxy in new_proxies if (cred := _proxy_credential(proxy))}
-        local_main_creds = {cred for proxy in local_main_proxies if (cred := _proxy_credential(proxy))}
-        new_non_panel_names = {
-            str(proxy["name"]) for proxy in new_proxies if not is_panel_info_node(str(proxy["name"]))
-        }
-        local_main_non_panel_names = {
-            str(proxy["name"]) for proxy in local_main_proxies if not is_panel_info_node(str(proxy["name"]))
-        }
-        same_provider = bool(
-            (new_creds & local_main_creds) or (new_non_panel_names & local_main_non_panel_names)
-        )
-        if same_provider:
-            local_sub_creds = _subscription_account_credentials(new_proxies) | (
-                new_creds & _subscription_account_credentials(local_main_proxies)
-            )
+    cfg_path = config_file(paths)
+    with advisory_file_lock(cfg_path.with_name(f"{cfg_path.name}.lock"), timeout=15.0):
+        existing = read_config(paths)
+        if isinstance(data.get("proxy-groups"), list):
+            # 完整配置订阅：订阅数据先剔除安全相关键；本地已存在的值（含安全键与
+            # 本地优先键）一律保留。区别仅在于本地缺失时：安全键保持缺失，本地优先键接受订阅值。
+            merged = {key: value for key, value in data.items() if key not in SUBSCRIPTION_STRIP_KEYS}
+            for key in SUBSCRIPTION_STRIP_KEYS | LOCAL_PREFERRED_KEYS:
+                if key in existing:
+                    merged[key] = existing[key]
+            _sanitize_subscription_providers(merged, existing)
+            # 先对新订阅自身去重（生成 `#2`），再比对本地附加节点，避免上一轮落盘的 `#2`
+            # 被误判成用户自建节点保留下来，进而滚雪球产生 `#2_`、`#2__`
+            _dedupe_proxy_names(merged)
+            _preserve_local_extra_proxies(merged, existing)
         else:
-            local_sub_creds = _subscription_account_credentials(new_proxies) | _subscription_account_credentials(
-                local_main_proxies
-            )
-        new_name_set = set(new_node_names)
-        old_node_names: list[str] = []
-        preserved_local_proxies: list[dict] = []
-        for proxy in local_proxies:
-            pname = str(proxy["name"])
-            if pname in new_name_set:
-                old_node_names.append(pname)
-                continue
-            if is_panel_info_node(pname) or _is_dedupe_artifact(pname, new_name_set):
-                old_node_names.append(pname)
-                continue
-            is_extra_sub = any(pname == pfx or pname.startswith(f"{pfx} ") for pfx in extra_sub_prefixes)
-            if is_extra_sub:
-                preserved_local_proxies.append(proxy)
-                continue
-            cred = _proxy_credential(proxy)
-            if local_sub_creds and (not cred or cred not in local_sub_creds):
-                preserved_local_proxies.append(proxy)
-                continue
-            old_node_names.append(pname)
-        merged = dict(existing)
-        merged["proxies"] = list(new_proxies) + preserved_local_proxies
-        existing_groups = existing.get("proxy-groups") or []
-        if existing_groups:
-            merged["proxy-groups"] = _rebuild_groups_with_new_nodes(
-                existing_groups, old_node_names, new_node_names
-            )
-        else:
-            merged["proxy-groups"] = [
-                {"name": "Proxy", "type": "select", "proxies": ["Auto", *new_node_names, "DIRECT"]},
-                {"name": "Auto", "type": "url-test", "proxies": list(new_node_names), "url": TEST_URL, "interval": 300},
+            # nodelist 型订阅只提供 proxies：以本地配置为基础，仅替换主订阅旧节点并沿用
+            # 本地分组模板重建成员，保留附加订阅节点/自建节点与 dns/mode/rules 等其余本地键，
+            # 避免 config.yaml 丢失 proxy-groups/rules/dns 导致 render/校验失败。
+            local_proxies = [
+                proxy for proxy in existing.get("proxies") or [] if isinstance(proxy, dict) and proxy.get("name")
             ]
-            if not merged.get("rules"):
-                merged["rules"] = ["GEOIP,CN,DIRECT,no-resolve", "MATCH,Proxy"]
-    merged["subscription-url"] = url
-    # 订阅可能自带重名节点；不处理会生成 mihomo 拒绝加载的配置
-    _dedupe_proxy_names(merged)
+            local_names = {str(proxy["name"]) for proxy in local_proxies}
+            extra_sub_prefixes = _detect_extra_sub_prefixes(existing, set(), local_names)
+            local_main_proxies = [
+                proxy
+                for proxy in local_proxies
+                if not any(str(proxy["name"]) == pfx or str(proxy["name"]).startswith(f"{pfx} ") for pfx in extra_sub_prefixes)
+            ]
+            new_proxies = [
+                proxy for proxy in data.get("proxies") or [] if isinstance(proxy, dict) and proxy.get("name")
+            ]
+            new_node_names = [str(proxy["name"]) for proxy in new_proxies]
+            if not new_node_names:
+                # 订阅未返回任何节点：直接落盘会把 url-test/fallback 组重建成
+                # 空成员（非法配置），宁可失败交给上层回滚，也不产出坏 config。
+                raise ValueError("nodelist 订阅未返回任何节点，已跳过合并")
+            new_creds = {cred for proxy in new_proxies if (cred := _proxy_credential(proxy))}
+            local_main_creds = {cred for proxy in local_main_proxies if (cred := _proxy_credential(proxy))}
+            new_non_panel_names = {
+                str(proxy["name"]) for proxy in new_proxies if not is_panel_info_node(str(proxy["name"]))
+            }
+            local_main_non_panel_names = {
+                str(proxy["name"]) for proxy in local_main_proxies if not is_panel_info_node(str(proxy["name"]))
+            }
+            same_provider = bool(
+                (new_creds & local_main_creds) or (new_non_panel_names & local_main_non_panel_names)
+            )
+            if same_provider:
+                local_sub_creds = _subscription_account_credentials(new_proxies) | (
+                    new_creds & _subscription_account_credentials(local_main_proxies)
+                )
+            else:
+                local_sub_creds = _subscription_account_credentials(new_proxies) | _subscription_account_credentials(
+                    local_main_proxies
+                )
+            new_name_set = set(new_node_names)
+            old_node_names: list[str] = []
+            preserved_local_proxies: list[dict] = []
+            for proxy in local_proxies:
+                pname = str(proxy["name"])
+                if pname in new_name_set:
+                    old_node_names.append(pname)
+                    continue
+                if is_panel_info_node(pname) or _is_dedupe_artifact(pname, new_name_set):
+                    old_node_names.append(pname)
+                    continue
+                is_extra_sub = any(pname == pfx or pname.startswith(f"{pfx} ") for pfx in extra_sub_prefixes)
+                if is_extra_sub:
+                    preserved_local_proxies.append(proxy)
+                    continue
+                cred = _proxy_credential(proxy)
+                if local_sub_creds and (not cred or cred not in local_sub_creds):
+                    preserved_local_proxies.append(proxy)
+                    continue
+                old_node_names.append(pname)
+            merged = dict(existing)
+            merged["proxies"] = list(new_proxies) + preserved_local_proxies
+            existing_groups = existing.get("proxy-groups") or []
+            if existing_groups:
+                merged["proxy-groups"] = _rebuild_groups_with_new_nodes(
+                    existing_groups, old_node_names, new_node_names
+                )
+            else:
+                merged["proxy-groups"] = [
+                    {"name": "Proxy", "type": "select", "proxies": ["Auto", *new_node_names, "DIRECT"]},
+                    {"name": "Auto", "type": "url-test", "proxies": list(new_node_names), "url": TEST_URL, "interval": 300},
+                ]
+                if not merged.get("rules"):
+                    merged["rules"] = ["GEOIP,CN,DIRECT,no-resolve", "MATCH,Proxy"]
+        merged["subscription-url"] = url
+        # 订阅可能自带重名节点；不处理会生成 mihomo 拒绝加载的配置
+        _dedupe_proxy_names(merged)
 
-    snapshot_file(paths, path, "config")
-    atomic_write_text(
-        path,
-        yaml.safe_dump(merged, allow_unicode=True, sort_keys=False),
-        mode=0o600,
-    )
+        snapshot_file(paths, cfg_path, "config")
+        atomic_write_text(
+            cfg_path,
+            yaml.safe_dump(merged, allow_unicode=True, sort_keys=False),
+            mode=0o600,
+        )
     _prune_stale_ai_state(paths, merged)
-    return path
+    return cfg_path
 
 
 def preview_subscription(paths: AppPaths, url: str, timeout: int = SUBSCRIPTION_TIMEOUT) -> SubscriptionPreview:
@@ -795,48 +850,49 @@ def upsert_extra_subscription(paths: AppPaths, name: str, url: str, attach_to: s
     if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.hostname:
         raise ValueError("订阅 URL 必须是有效的 http/https 地址")
 
-    config = read_config(paths)
-    group_names = {
-        str(group.get("name"))
-        for group in config.get("proxy-groups") or []
-        if isinstance(group, dict) and group.get("name")
-    }
-    if attach_to and attach_to not in group_names:
-        raise ValueError(f"挂载目标分组不存在: {attach_to}")
-
-    subscriptions = [item for item in config.get("subscriptions") or [] if isinstance(item, dict)]
-    existing_subscription_names = {
-        str(item.get("name") or "").strip()
-        for item in subscriptions
-        if str(item.get("name") or "").strip()
-    }
-    if name in group_names and name not in existing_subscription_names:
-        raise ValueError(f"附加订阅名与现有分组冲突: {name}")
-    if attach_to == name:
-        raise ValueError("附加订阅不能挂载到自身")
-    entry = {"name": name, "url": url}
-    if attach_to:
-        entry["attach-to"] = attach_to
-    replaced = False
-    updated: list[dict] = []
-    for item in subscriptions:
-        if str(item.get("name") or "").strip() == name:
-            if not replaced:
-                updated.append(entry)
-                replaced = True
-            continue
-        updated.append(item)
-    if not replaced:
-        updated.append(entry)
-    config["subscriptions"] = updated
-
     path = config_file(paths)
-    snapshot_file(paths, path, "config")
-    atomic_write_text(
-        path,
-        yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
-        mode=0o600,
-    )
+    with advisory_file_lock(path.with_name(f"{path.name}.lock"), timeout=15.0):
+        config = read_config(paths)
+        group_names = {
+            str(group.get("name"))
+            for group in config.get("proxy-groups") or []
+            if isinstance(group, dict) and group.get("name")
+        }
+        if attach_to and attach_to not in group_names:
+            raise ValueError(f"挂载目标分组不存在: {attach_to}")
+
+        subscriptions = [item for item in config.get("subscriptions") or [] if isinstance(item, dict)]
+        existing_subscription_names = {
+            str(item.get("name") or "").strip()
+            for item in subscriptions
+            if str(item.get("name") or "").strip()
+        }
+        if name in group_names and name not in existing_subscription_names:
+            raise ValueError(f"附加订阅名与现有分组冲突: {name}")
+        if attach_to == name:
+            raise ValueError("附加订阅不能挂载到自身")
+        entry = {"name": name, "url": url}
+        if attach_to:
+            entry["attach-to"] = attach_to
+        replaced = False
+        updated: list[dict] = []
+        for item in subscriptions:
+            if str(item.get("name") or "").strip() == name:
+                if not replaced:
+                    updated.append(entry)
+                    replaced = True
+                continue
+            updated.append(item)
+        if not replaced:
+            updated.append(entry)
+        config["subscriptions"] = updated
+
+        snapshot_file(paths, path, "config")
+        atomic_write_text(
+            path,
+            yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
+            mode=0o600,
+        )
     return path
 
 
@@ -911,64 +967,66 @@ def apply_extra_subscriptions(
     if not downloaded:
         return results
 
-    sub_names = {name for name, _, _ in downloaded}
-    proxies: list = [
-        proxy
-        for proxy in config.get("proxies") or []
-        if not (
-            isinstance(proxy, dict)
-            and isinstance(proxy.get("name"), str)
-            and any(proxy["name"] == n or proxy["name"].startswith(f"{n} ") for n in sub_names)
-        )
-    ]
-    groups: list = [
-        group
-        for group in config.get("proxy-groups") or []
-        if not (
-            isinstance(group, dict)
-            and isinstance(group.get("name"), str)
-            and any(group["name"] == n or group["name"].startswith(f"{n}-") for n in sub_names)
-        )
-    ]
-    managed_attachments = {name: attach_to for name, _, attach_to in downloaded if attach_to}
-    for group in groups:
-        if not isinstance(group, dict) or not isinstance(group.get("proxies"), list):
-            continue
-        group["proxies"] = [
-            member
-            for member in group["proxies"]
-            if str(member) not in managed_attachments
-        ]
-
-    for name, sub_proxies, attach_to in downloaded:
-        prefixed: list = []
-        for proxy in sub_proxies:
-            renamed = dict(proxy)
-            renamed["name"] = f"{name} {str(proxy['name'])}"
-            prefixed.append(renamed)
-        proxies.extend(prefixed)
-        groups.extend(_subscription_region_groups(name, prefixed))
-        if attach_to:
-            parent = next(
-                (group for group in groups if isinstance(group, dict) and str(group.get("name")) == attach_to),
-                None,
-            )
-            if parent is not None:
-                members = parent.setdefault("proxies", [])
-                if name not in members:
-                    members.append(name)
-    config["proxies"] = proxies
-    config["proxy-groups"] = groups
-    # 附加订阅同样可能引入重名节点（见 _dedupe_proxy_names）
-    _dedupe_proxy_names(config)
-
     path = config_file(paths)
-    snapshot_file(paths, path, "config")
-    atomic_write_text(
-        path,
-        yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
-        mode=0o600,
-    )
+    with advisory_file_lock(path.with_name(f"{path.name}.lock"), timeout=15.0):
+        config = read_config(paths)
+        sub_names = {name for name, _, _ in downloaded}
+        proxies: list = [
+            proxy
+            for proxy in config.get("proxies") or []
+            if not (
+                isinstance(proxy, dict)
+                and isinstance(proxy.get("name"), str)
+                and any(proxy["name"] == n or proxy["name"].startswith(f"{n} ") for n in sub_names)
+            )
+        ]
+        groups: list = [
+            group
+            for group in config.get("proxy-groups") or []
+            if not (
+                isinstance(group, dict)
+                and isinstance(group.get("name"), str)
+                and any(group["name"] == n or group["name"].startswith(f"{n}-") for n in sub_names)
+            )
+        ]
+        managed_attachments = {name: attach_to for name, _, attach_to in downloaded if attach_to}
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("proxies"), list):
+                continue
+            group["proxies"] = [
+                member
+                for member in group["proxies"]
+                if str(member) not in managed_attachments
+            ]
+
+        for name, sub_proxies, attach_to in downloaded:
+            prefixed: list = []
+            for proxy in sub_proxies:
+                renamed = dict(proxy)
+                renamed["name"] = f"{name} {str(proxy['name'])}"
+                prefixed.append(renamed)
+            proxies.extend(prefixed)
+            groups.extend(_subscription_region_groups(name, prefixed))
+            if attach_to:
+                parent = next(
+                    (group for group in groups if isinstance(group, dict) and str(group.get("name")) == attach_to),
+                    None,
+                )
+                if parent is not None:
+                    members = parent.setdefault("proxies", [])
+                    if name not in members:
+                        members.append(name)
+        config["proxies"] = proxies
+        config["proxy-groups"] = groups
+        # 附加订阅同样可能引入重名节点（见 _dedupe_proxy_names）
+        _dedupe_proxy_names(config)
+
+        snapshot_file(paths, path, "config")
+        atomic_write_text(
+            path,
+            yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
+            mode=0o600,
+        )
     return results
 
 
@@ -1070,10 +1128,14 @@ class RefreshService:
             report.hot_reloaded = True
         except APIRequestError as exc:
             if 400 <= exc.status < 500 and exc.status not in {401, 403}:
-                # Mihomo 运行正常且明确拒绝了新配置（4xx 非鉴权错误）：直接回滚磁盘上的 runtime.yaml，
-                # 绝不重启杀死正在服务的健康内核。（401/403 可能是轮换 secret 导致，需回退重启使新密钥生效）
+                # Mihomo 运行正常且明确拒绝了新配置（4xx 非鉴权错误）：直接回滚磁盘上的 runtime.yaml
+                # 以及本次 refresh 改动过的 config.yaml，绝不重启杀死正在服务的健康内核。
                 _notify("新配置被 Mihomo 拒绝，正在回滚上一版运行配置…")
                 rolled_back = self._rollback_runtime()
+                if report.subscription == "已更新" or any(
+                    item.status == "已更新" for item in report.extra_subscriptions
+                ):
+                    self._rollback_config()
                 if rolled_back is None:
                     raise RuntimeError(
                         f"错误: 新配置被 Mihomo 拒绝 (HTTP {exc.status})，且没有可回滚的运行配置: {exc}"
@@ -1147,6 +1209,16 @@ class RefreshService:
         if not snapshots:
             return None
         return restore_snapshot(self.paths, snapshots[0])
+
+    def _rollback_config(self) -> Path | None:
+        """把 config.yaml 回滚到最近一份快照，防止下次定时 render 把已回滚的坏订阅重新渲染。"""
+        snapshots = list_snapshots(self.paths, "config")
+        if not snapshots:
+            return None
+        try:
+            return restore_snapshot(self.paths, snapshots[0])
+        except Exception:
+            return None
 
     def _wait_for_api(self) -> None:
         deadline = time.monotonic() + API_READY_TIMEOUT

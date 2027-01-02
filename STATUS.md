@@ -1,6 +1,6 @@
 # 项目状态
 
-更新日期：2026-11-29
+更新日期：2027-01-02
 
 ## 当前阶段
 
@@ -15,6 +15,8 @@
 - 退役条件与分阶段步骤见 [proxy.sh 退役计划](docs/plans/2026-07-18-proxy-sh-retirement.md)
 
 ## 最近里程碑
+
+- 2027-01 **全栈审计深度整改与模块化拆分**：完成 `ChinaMax` `,no-resolve` 修复（移除 `DOMAIN-KEYWORD,stripe`）、`clash-verge-script.js` 与 `runtime.py` 全面对齐、Verge 局部脚本保护与 `verge-dir` 持久化、`why.py` 性能与语义修复、安全与并发加固（CGNAT/非规范 IPv4/provider 净化/H2 写锁与空闲超时/统计回滚/AB-BA 死锁消除）、4 个大文件拆分（`cli_tables.py`/`cli_render_status.py`/`ai_watch_logs.py`/`ai_watch_conn.py`/`h2_ws.py`/`h2_bridge.py`/`verge_script.py`）、TUI `AI-CLAUDE` 对齐、13 条 CLI `--json` 补齐、`[keepalive]` 可选依赖拆分及文档/CI/换行规范化
 
 - 2026-11-29 **v1.2.0 全面审计与收口**：修复 P0 安全与路由缺陷（Verge JS 模板单次行锚定替换防注入、`profiles.yaml` 路径穿越拦截、`SUBSCRIPTION_STRIP_KEYS` 扩充与重定向 SSRF 防护、`:7895` `CONNECT` 白名单 + CA `NameConstraints`、修正 `AI-CLAUDE`/下载直连/局域网 CIDR 与 `PROCESS-NAME` 规则顺序、`clash-verge-script.js` 补回 `GEOIP,CN,DIRECT,no-resolve` 与 `proxy-providers` 早返回保护）；新增 `ai_registry.py` 补齐 `AI-CLAUDE` 全命令链路；加固 `h2_keepalive.py` 与跨进程文件锁/SQLite 事务；实现 Windows 原生交互选择器、`ctypes` 进程指标与全绿 Windows pytest；实现 `APIBackend` Keep-Alive 连接池并拆分 `ai_prefer.py`/`telemetry.py`/`cli_commands.py`/`h2_certs.py`/`ai_watch_proc.py`；清理 4 个冗余依赖与死代码，将 `ChinaMax.yml` 打包进 wheel；CI 升级为 Python 3.11–3.13 + Windows 矩阵 + Node.js 单测 + Ruff `E/F/W/I/B/UP` + systemd/GA 验签加固
 

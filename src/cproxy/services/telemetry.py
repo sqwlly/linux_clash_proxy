@@ -7,6 +7,7 @@ Windows `verge daemon`，供 `cproxy status` / `cproxy doctor` / `cproxy ops` / 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -163,6 +164,7 @@ def _probe_systemd_timer_schedule(paths: AppPaths, now: float) -> dict[str, dict
             text=True,
             timeout=2.0,
             check=False,
+            env={**os.environ, "LC_ALL": "C"},
         )
         if proc.returncode == 0 and proc.stdout:
             schedule.update(_parse_list_timers_output(proc.stdout, now))
@@ -177,6 +179,7 @@ def _probe_systemd_timer_schedule(paths: AppPaths, now: float) -> dict[str, dict
                 text=True,
                 timeout=2.0,
                 check=False,
+                env={**os.environ, "LC_ALL": "C"},
             )
             if proc_sys.returncode == 0 and proc_sys.stdout:
                 schedule.update(_parse_list_timers_output(proc_sys.stdout, now))
@@ -439,7 +442,11 @@ def collect_scheduler_telemetry(
     heartbeat_fresh = heartbeat_age_sec is not None and heartbeat_age_sec <= max_heartbeat_age_sec
     daemon_ok = bool(
         heartbeat_fresh
-        and (pid_alive or timers_ok or (heartbeat_age_sec is not None and heartbeat_age_sec <= 60.0))
+        and (
+            pid_alive
+            or timers_ok
+            or (daemon_pid is None and not installed_timers and heartbeat_age_sec is not None and heartbeat_age_sec <= 60.0)
+        )
     )
     configured = bool(
         scheduler_mode != "none"
@@ -685,8 +692,8 @@ def collect_default_egress_status(
 
     match_group: str | None = None
     for rule in reversed(rules):
-        text = str(rule)
-        if text.startswith("MATCH,"):
+        text = str(rule).strip()
+        if text.upper().startswith(("MATCH,", "FINAL,")):
             target = text.split(",", 1)[1].strip()
             if target:
                 match_group = target
@@ -846,35 +853,35 @@ def collect_ai_egress_deep_status(
         healthy_count = sum(1 for c in leaf_cands if c not in dead_cands and c not in cooled_set)
 
         next_standby = [
-            c
-            for c in leaf_cands
-            if c != leaf
-            and c not in cooled_set
-            and c not in dead_cands
-            and not is_iepl_node(c, paths)
-            and not (active_bans and is_node_banned(c, active_bans))
-            and not (gname == "AI-GEMINI" and is_gemini_geo_blocked(c, paths, now=ts))
-            and not (gname == "AI-CLAUDE" and is_claude_blocked(c, paths, now=ts))
+            cand
+            for cand in leaf_cands
+            if cand != leaf
+            and cand not in cooled_set
+            and cand not in dead_cands
+            and not is_iepl_node(cand, paths)
+            and not (active_bans and is_node_banned(cand, active_bans))
+            and not (gname == "AI-GEMINI" and is_gemini_geo_blocked(cand, paths, now=ts))
+            and not (gname == "AI-CLAUDE" and is_claude_blocked(cand, paths, now=ts))
         ]
         if len(next_standby) < 2:
-            for c in leaf_cands:
+            for cand in leaf_cands:
                 if (
-                    c != leaf
-                    and c not in next_standby
-                    and c not in dead_cands
-                    and not (active_bans and is_node_banned(c, active_bans))
+                    cand != leaf
+                    and cand not in next_standby
+                    and cand not in dead_cands
+                    and not (active_bans and is_node_banned(cand, active_bans))
                 ):
-                    next_standby.append(c)
+                    next_standby.append(cand)
                 if len(next_standby) >= 2:
                     break
         if len(next_standby) < 2:
-            for c in leaf_cands:
+            for cand in leaf_cands:
                 if (
-                    c != leaf
-                    and c not in next_standby
-                    and not (active_bans and is_node_banned(c, active_bans))
+                    cand != leaf
+                    and cand not in next_standby
+                    and not (active_bans and is_node_banned(cand, active_bans))
                 ):
-                    next_standby.append(c)
+                    next_standby.append(cand)
                 if len(next_standby) >= 2:
                     break
 
@@ -885,9 +892,9 @@ def collect_ai_egress_deep_status(
             "delay": leaf_delay,
             "alive": leaf_alive,
             "protocol": leaf_protocol,
-            "verdict": str(last_verdicts.get(gname) or "ok" if sched.get("configured") else "-"),
+            "verdict": str(last_verdicts.get(gname) or "-"),
             "is_iepl": iepl,
-            "line_label": "专线/IEPL [风险]" if iepl else "1X 独立 IP [安全]",
+            "line_label": "专线/IEPL [风险]" if iepl else "非专线 [安全]",
             "active_connections": conn_counts.get(gname, 0),
             "next_candidates": next_standby[:2],
             "pool_size": len(leaf_cands),

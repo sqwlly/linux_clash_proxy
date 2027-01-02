@@ -6,6 +6,7 @@ import os
 import ssl
 import threading
 import time
+import weakref
 from datetime import datetime
 from importlib import import_module
 from io import BytesIO
@@ -360,8 +361,15 @@ class APIBackend:
         self._openers: dict[tuple[str, str | None], OpenerDirector] = {}
         self._openers_lock = threading.Lock()
         self._pool = _KeepAliveConnectionPool()
+        self._pool_finalizer = weakref.finalize(self, self._pool.close_all)
         self._ctrl_cache_lock = threading.Lock()
         self._ctrl_cache: tuple[tuple[Any, ...], str, str, int] | None = None
+
+    def __enter__(self) -> APIBackend:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def close(self) -> None:
         """主动释放连接池内所有空闲 TCP 连接。"""
@@ -580,8 +588,10 @@ class APIBackend:
             return opener
 
     def _tls_context(self, url: str) -> ssl.SSLContext | None:
+        from ..security import _is_loopback_host
+
         parsed = urlparse(url)
-        if parsed.scheme != "https" or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}:
+        if parsed.scheme != "https" or not _is_loopback_host(parsed.hostname or ""):
             return None
         # Mihomo's loopback TLS controller uses a self-signed certificate by default.
         return ssl._create_unverified_context()
@@ -711,26 +721,28 @@ class APIBackend:
         connections = payload.get("connections") if isinstance(payload, dict) else []
         if not isinstance(connections, list):
             return 0
+        from ..services.probe import is_static_iepl_node
+
         dropped = 0
         for item in connections:
             if not isinstance(item, dict):
                 continue
             chains = [str(part) for part in (item.get("chains") or [])]
             chain_set = set(chains)
-            leaf_upper = chains[0].upper() if chains else ""
-            on_protected_ai_safe = (
-                ("AI-GEMINI" in chain_set or "AI-CLAUDE" in chain_set)
-                and bool(leaf_upper)
-                and not any(kw in leaf_upper for kw in ("IEPL", "IPLC", "内网专线"))
-            )
-            if on_protected_ai_safe:
-                continue
+            leaf_name = chains[0] if chains else ""
             if isinstance(group_names, dict):
                 should_drop = any(
                     grp in chain_set and target not in chain_set
                     for grp, target in group_names.items()
                 )
             else:
+                on_protected_ai_safe = (
+                    ("AI-GEMINI" in chain_set or "AI-CLAUDE" in chain_set)
+                    and bool(leaf_name)
+                    and not is_static_iepl_node(leaf_name, self.paths)
+                )
+                if on_protected_ai_safe:
+                    continue
                 should_drop = any(part in group_names for part in chain_set)
             if not should_drop:
                 continue
@@ -744,7 +756,7 @@ class APIBackend:
             dropped += 1
         return dropped
 
-    def reload_config(self, path: str) -> dict[str, Any]:
+    def reload_config(self, path: str, *, request_timeout: float | None = None) -> dict[str, Any]:
         # PUT /configs?force=true 会把所有 selector 重置成 YAML 第一项。
         # Gemini/Antigravity 对出口 IP 粘滞，重载后若从美国跳回日本会立刻 400。
         snapshot: dict[str, str] = {}
@@ -752,7 +764,17 @@ class APIBackend:
             snapshot = self.selector_now()
         except APIUnavailableError:
             snapshot = {}
-        result = self.request("PUT", "/configs?force=true", {"path": path})
+        eff_timeout = (
+            request_timeout
+            if request_timeout is not None
+            else max(15.0, float(self.request_timeout()))
+        )
+        result = self.request(
+            "PUT",
+            "/configs?force=true",
+            {"path": path},
+            request_timeout=eff_timeout,
+        )
         if snapshot:
             try:
                 self.restore_selectors(snapshot)
@@ -777,11 +799,16 @@ class APIBackend:
         try:
             self.request("PUT", f"/proxies/{quote(group_name, safe='')}", {"name": target_name})
         except BaseException:
-            if should_sync_prefer and prev_synced is not None:
+            if should_sync_prefer:
                 try:
-                    from ..services.ai_prefer import record_cproxy_fixed_selection
+                    if prev_synced is not None:
+                        from ..services.ai_prefer import record_cproxy_fixed_selection
 
-                    record_cproxy_fixed_selection(self.paths, group_name, prev_synced)
+                        record_cproxy_fixed_selection(self.paths, group_name, prev_synced)
+                    else:
+                        from ..services.ai_prefer import clear_cproxy_fixed_selection
+
+                        clear_cproxy_fixed_selection(self.paths, group_name)
                 except Exception:
                     pass
             raise
@@ -830,14 +857,16 @@ class APIBackend:
     def get_proxy_providers(self) -> dict[str, Any]:
         return self.request("GET", "/providers/proxies")
 
-    def update_proxy_provider(self, name: str) -> None:
-        self.request("PUT", f"/providers/proxies/{quote(name, safe='')}")
+    def update_proxy_provider(self, name: str, *, request_timeout: float | None = None) -> None:
+        eff_timeout = request_timeout if request_timeout is not None else max(15.0, float(self.request_timeout()))
+        self.request("PUT", f"/providers/proxies/{quote(name, safe='')}", request_timeout=eff_timeout)
 
     def get_rule_providers(self) -> dict[str, Any]:
         return self.request("GET", "/providers/rules")
 
-    def update_rule_provider(self, name: str) -> None:
-        self.request("PUT", f"/providers/rules/{quote(name, safe='')}")
+    def update_rule_provider(self, name: str, *, request_timeout: float | None = None) -> None:
+        eff_timeout = request_timeout if request_timeout is not None else max(15.0, float(self.request_timeout()))
+        self.request("PUT", f"/providers/rules/{quote(name, safe='')}", request_timeout=eff_timeout)
 
     def get_rules(self) -> dict[str, Any]:
         return self.request("GET", "/rules")

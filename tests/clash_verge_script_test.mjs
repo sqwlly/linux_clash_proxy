@@ -251,4 +251,39 @@ assert.ok(normOut.rules.includes("RULE-SET,OpenAI-Site,AI-MANUAL"));
 assert.ok(normOut.rules.includes("RULE-SET,OpenAI-IP,AI-MANUAL,no-resolve"));
 assert.ok(normOut.rules.includes("RULE-SET,Claude,AI-CLAUDE"));
 
+// DNS 加固回归：拒绝 #PROXY、伪路径 //alidns.com，清理 nameserver-policy，尊重 whitelist，注入 OpenAI hosts，面板节点归 OTHER
+const hardenedOut = main({
+  proxies: [
+    { name: "剩余流量：100GB 美国", type: "vless", server: "info.example.com", port: 443 },
+    { name: "🇺🇸US-1X", type: "vless", server: "us.example.com", port: 443 },
+    { name: "🇸🇬SG-1X", type: "ss", server: "sg.example.com", port: 443, cipher: "aes-128-gcm", password: "x" },
+  ],
+  "proxy-groups": [{ name: "PROXY", type: "select", proxies: ["🇺🇸US-1X", "🇸🇬SG-1X"] }],
+  dns: {
+    "enhanced-mode": "fake-ip",
+    "fake-ip-filter-mode": "whitelist",
+    "fake-ip-filter": ["+.example.com"],
+    nameserver: [
+      "https://223.5.5.5/dns-query#PROXY",
+      "https://evil.com//alidns.com/dns-query",
+      "https://doh.pub/dns-query",
+    ],
+    "direct-nameserver": ["https://1.1.1.1/dns-query", "https://223.5.5.5/dns-query"],
+    "nameserver-policy": {
+      "+.bad.example": "https://1.1.1.1/dns-query",
+      "+.cn": "https://223.5.5.5/dns-query",
+    },
+  },
+  rules: ["GEOIP,cn,DIRECT", "GEOIP,CN,DIRECT,no-resolve", "MATCH,PROXY"],
+});
+assert.deepEqual([...hardenedOut.dns.nameserver], ["https://doh.pub/dns-query"]);
+assert.deepEqual([...hardenedOut.dns["direct-nameserver"]], ["https://223.5.5.5/dns-query"]);
+assert.deepEqual({ ...hardenedOut.dns["nameserver-policy"] }, { "+.cn": "https://223.5.5.5/dns-query" });
+assert.deepEqual([...hardenedOut.dns["fake-ip-filter"]], ["+.example.com"]);
+assert.equal(hardenedOut.hosts["chatgpt.com"], "172.64.155.209");
+assert.equal(hardenedOut.dns["use-hosts"], true);
+assert.equal(hardenedOut.proxies.find(p => p.name === "🇺🇸US-1X")["ip-version"], "ipv4");
+assert.equal(hardenedOut.rules.filter(r => /^GEOIP,cn,DIRECT/i.test(r)).length, 1);
+assert.ok(hardenedOut.rules.some(r => r.includes("PROCESS-NAME,google-chrome") && r.includes("AI-MANUAL-KEEPALIVE")));
+
 console.log("clash_verge_script_test.mjs: PASS");

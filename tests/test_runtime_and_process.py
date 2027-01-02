@@ -53,7 +53,7 @@ proxy-groups:
     proxies:
       - 🇸🇬 Singapore丨01
 rules:
-  - RULE-SET,ChinaMax,DIRECT
+  - RULE-SET,ChinaMax,DIRECT,no-resolve
   - MATCH,SSRDOG
         """.strip()
         + "\n",
@@ -303,7 +303,7 @@ proxy-groups:
     proxies:
       - 🇸🇬 Singapore丨01
 rules:
-  - RULE-SET,ChinaMax,DIRECT
+  - RULE-SET,ChinaMax,DIRECT,no-resolve
   - MATCH,SSRDOG
         """.strip()
         + "\n",
@@ -420,7 +420,7 @@ proxy-groups:
     proxies:
       - 🇸🇬 Singapore丨01
 rules:
-  - RULE-SET,ChinaMax,DIRECT
+  - RULE-SET,ChinaMax,DIRECT,no-resolve
   - MATCH,SSRDOG
         """.strip()
         + "\n",
@@ -779,7 +779,9 @@ rules:
     assert render_result.returncode == 0, render_result.stderr
     assert runtime_file.is_file()
     assert "geosite:" not in runtime_text
-    assert "fallback-filter:" in runtime_text
+    assert "fallback:" not in runtime_text
+    assert "fallback-filter:" not in runtime_text
+    assert "respect-rules: false" in runtime_text
 
 
 def test_render_injects_chinamax_when_missing_from_source(tmp_path: Path):
@@ -851,9 +853,9 @@ rules:
     assert providers["ChinaMax"]["path"] == "./ruleset/ChinaMax.yml"
 
     rules = runtime_data.get("rules", [])
-    assert "RULE-SET,ChinaMax,DIRECT" in rules
+    assert "RULE-SET,ChinaMax,DIRECT,no-resolve" in rules
 
-    idx_chinamax = rules.index("RULE-SET,ChinaMax,DIRECT")
+    idx_chinamax = rules.index("RULE-SET,ChinaMax,DIRECT,no-resolve")
     idx_geoip = rules.index("GEOIP,CN,DIRECT,no-resolve")
     idx_match = next(i for i, r in enumerate(rules) if r.startswith("MATCH,"))
     idx_ai = next(i for i, r in enumerate(rules) if "AI-MANUAL" in r)

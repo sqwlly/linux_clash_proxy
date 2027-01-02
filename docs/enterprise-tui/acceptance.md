@@ -1,6 +1,6 @@
 # 企业 TUI 验收命令
 
-本文档把 `deep-research-report.md` 的验收要求落到当前 Python/Textual cproxy 项目。命令默认在仓库根目录执行。
+本文档把 `docs/enterprise-tui/source-research-report.md` 的验收要求落到当前 Python/Textual cproxy 项目。命令默认在仓库根目录执行。
 
 ## 基础静态审计
 

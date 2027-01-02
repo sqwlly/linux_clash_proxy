@@ -15,10 +15,18 @@ cleanup_tmp() {
 trap cleanup_tmp EXIT
 
 package_target() {
-    if [ "${CPROXY_INSTALL_TUI:-1}" = "0" ]; then
+    local extras=()
+    if [ "${CPROXY_INSTALL_KEEPALIVE:-1}" != "0" ]; then
+        extras+=("keepalive")
+    fi
+    if [ "${CPROXY_INSTALL_TUI:-1}" != "0" ]; then
+        extras+=("tui")
+    fi
+    if [ "${#extras[@]}" -eq 0 ]; then
         printf '%s\n' "$ROOT_DIR"
     else
-        printf '%s[tui]\n' "$ROOT_DIR"
+        local IFS=,
+        printf '%s[%s]\n' "$ROOT_DIR" "${extras[*]}"
     fi
 }
 
@@ -50,13 +58,56 @@ install_with_pip() {
     fi
 }
 
-install_runtime_dependencies() {
-    local specs=("PyYAML>=6" "h2>=4" "cryptography>=42" "utls>=2026.10.3")
-    if [ "${CPROXY_INSTALL_TUI:-1}" != "0" ]; then
-        specs+=("textual>=5.0")
+pip_break_system_args() {
+    if python3 -c "import sysconfig, pathlib; p = pathlib.Path(sysconfig.get_path('stdlib') or '') / 'EXTERNALLY-MANAGED'; raise SystemExit(0 if p.is_file() else 1)" 2>/dev/null; then
+        printf '%s\n' "--break-system-packages"
     fi
+}
+
+install_runtime_dependencies() {
+    local extra_names=()
+    if [ "${CPROXY_INSTALL_KEEPALIVE:-1}" != "0" ]; then
+        extra_names+=("keepalive")
+    fi
+    if [ "${CPROXY_INSTALL_TUI:-1}" != "0" ]; then
+        extra_names+=("tui")
+    fi
+    local extras_csv=""
+    if [ "${#extra_names[@]}" -gt 0 ]; then
+        local IFS=,
+        extras_csv="${extra_names[*]}"
+    fi
+    local specs=()
+    while IFS= read -r line; do
+        [ -n "$line" ] && specs+=("$line")
+    done < <(python3 - "$ROOT_DIR/pyproject.toml" "$extras_csv" <<'PY'
+import pathlib, sys, tomllib
+data = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+deps = list(data.get("project", {}).get("dependencies", []))
+opt = data.get("project", {}).get("optional-dependencies", {})
+for extra in [e.strip() for e in sys.argv[2].split(",") if e.strip()]:
+    for item in opt.get(extra, []):
+        if item not in deps:
+            deps.append(item)
+for item in deps:
+    print(item)
+PY
+)
+    if [ "${#specs[@]}" -eq 0 ]; then
+        specs=("PyYAML>=6")
+        if [ "${CPROXY_INSTALL_KEEPALIVE:-1}" != "0" ]; then
+            specs+=("h2>=4" "cryptography>=42" "utls>=2026.10.3")
+        fi
+        if [ "${CPROXY_INSTALL_TUI:-1}" != "0" ]; then
+            specs+=("textual>=5.0")
+        fi
+    fi
+    local pip_flags=()
+    local break_flag
+    break_flag="$(pip_break_system_args)"
+    [ -n "$break_flag" ] && pip_flags+=("$break_flag")
     # 不带 --upgrade：已满足约束的系统包保持原版本，只补缺失或不满足最低版本的依赖。
-    python3 -m pip install "${specs[@]}"
+    python3 -m pip install "${pip_flags[@]}" "${specs[@]}"
 }
 
 # root 下的安装路径。刻意不带 --user：root 的 --user 会装到 /root/.local，而
@@ -66,12 +117,16 @@ install_runtime_dependencies() {
 install_system_wide() {
     local target
     target="$(package_target)"
+    local pip_flags=()
+    local break_flag
+    break_flag="$(pip_break_system_args)"
+    [ -n "$break_flag" ] && pip_flags+=("$break_flag")
     install_runtime_dependencies
     if [ "${CPROXY_EDITABLE:-1}" = "0" ]; then
         # 依赖已按最低版本单独检查；这里只替换项目本体，不重复重装系统包。
-        python3 -m pip install --force-reinstall --no-deps "$target"
+        python3 -m pip install "${pip_flags[@]}" --force-reinstall --no-deps "$target"
     else
-        python3 -m pip install --no-deps --editable "$target"
+        python3 -m pip install "${pip_flags[@]}" --no-deps --editable "$target"
     fi
 }
 

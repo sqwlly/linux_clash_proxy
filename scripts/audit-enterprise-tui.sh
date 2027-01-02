@@ -88,7 +88,7 @@ check_no_go_rewrite() {
 
     if has_rg; then
         if rg -q \
-            -g '!deep-research-report.md' \
+            -g '!docs/enterprise-tui/source-research-report.md' \
             -g '!docs/enterprise-tui/**' \
             -g '!*.pyc' \
             -g '!.data/**' \
@@ -110,7 +110,7 @@ check_no_go_rewrite() {
                 -o -path "${ROOT_DIR}/.venv" \
                 -o -path "${ROOT_DIR}/.data" \
                 -o -path "${ROOT_DIR}/docs/enterprise-tui" \) -prune \
-                -o -type f ! -name '*.pyc' ! -name 'deep-research-report.md' -print0
+                -o -type f ! -name '*.pyc' ! -path './docs/enterprise-tui/source-research-report.md' -print0
         )
 
         if [ "$found" -eq 1 ]; then
@@ -146,7 +146,7 @@ report_git_scope() {
 
 say "[audit] repository: ${ROOT_DIR}"
 
-check_file "deep-research-report.md" "source report"
+check_file "docs/enterprise-tui/source-research-report.md" "source report"
 check_file "docs/enterprise-tui/overview.md" "enterprise TUI overview"
 check_file "docs/enterprise-tui/acceptance.md" "enterprise TUI acceptance"
 check_file "docs/enterprise-tui/security-ops.md" "enterprise TUI security and ops"

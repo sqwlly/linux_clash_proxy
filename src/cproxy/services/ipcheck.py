@@ -13,7 +13,9 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from ..backend.api import APIBackend
 from ..config import AppPaths
+from ..names import resolve_group_alias
 from ..proxyenv import proxy_http_url
+from .query import QueryService
 
 IPOK_API = "https://ipok.io/api/ip"
 DEFAULT_TIMEOUT = 30
@@ -202,6 +204,25 @@ class IpCheckService:
             raise IpCheckError("错误: ipok.io 返回格式异常（期望 JSON 对象）")
         return payload
 
+    def _resolve_default_check_group(self, groups: dict[str, Any], node: str) -> str:
+        try:
+            match_group = QueryService(self.paths).match_rule_group()
+        except Exception:
+            match_group = None
+        if match_group and match_group in groups:
+            return match_group
+        for name, grp in groups.items():
+            if name == "GLOBAL" or name.startswith("AI-"):
+                continue
+            gtype = str(getattr(grp, "type", "") or "").strip().lower()
+            if gtype in {"select", "selector"}:
+                return name
+        for name, grp in groups.items():
+            candidates = getattr(grp, "candidates", ()) or ()
+            if node in candidates:
+                return name
+        return DEFAULT_CHECK_GROUP
+
     def check(
         self,
         ip: str | None = None,
@@ -211,13 +232,22 @@ class IpCheckService:
         warn: Callable[[str], None] | None = None,
     ) -> IpPurityReport:
         timeout = max(1, timeout)
-        if node and not group:
-            group = DEFAULT_CHECK_GROUP
         previous: str | None = None
         switched = False
         try:
-            if group and node:
-                current = self.api.get_groups().get(group)
+            if node:
+                groups = self.api.get_groups()
+                if not group:
+                    group = self._resolve_default_check_group(groups, node)
+                elif group not in groups:
+                    try:
+                        match_group = QueryService(self.paths).match_rule_group()
+                    except Exception:
+                        match_group = None
+                    aliased = resolve_group_alias(group, groups.keys(), match_group=match_group)
+                    if aliased:
+                        group = aliased
+                current = groups.get(group)
                 if current is None:
                     raise IpCheckError(f"错误: 未找到代理组: {group}")
                 if node not in current.candidates:

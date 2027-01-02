@@ -550,3 +550,251 @@ def test_api_backend_keepalive_reuses_tcp_connection_and_rejects_pipe(tmp_path: 
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_security_hardening_cgnat_noncanonical_ipv4_cors_allow_lan_and_whitespace_secret(tmp_path: Path):
+    from cproxy.security import is_private_or_loopback_host, validate_controller_security
+
+    assert is_private_or_loopback_host("100.64.0.1") is True
+    assert is_private_or_loopback_host("0x7f000001") is True
+    assert is_private_or_loopback_host("2130706433") is True
+    assert is_private_or_loopback_host("0177.0.0.1") is True
+    assert is_private_or_loopback_host("8.8.8.8") is False
+
+    paths = _make_paths(tmp_path)
+    config_file(paths).parent.mkdir(parents=True, exist_ok=True)
+    config_file(paths).write_text(
+        yaml.safe_dump(
+            {
+                "external-controller": "127.0.0.1:9090",
+                "secret": "   ",
+                "allow-lan": True,
+                "bind-address": "192.168.1.10",
+                "external-controller-cors": {
+                    "allow-origins": ["*"],
+                    "allow-private-network": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = validate_controller_security(paths)
+    codes = {i.code for i in report.issues}
+    assert "missing-secret" in codes
+    assert "allow-lan-unauthenticated" in codes
+    assert "permissive-controller-cors" in codes
+
+
+def test_refresh_sanitize_subscription_providers_blocks_traversal_and_private_urls():
+    from cproxy.services.refresh import _sanitize_subscription_providers
+
+    merged = {
+        "rule-providers": {
+            "bad_path": {"type": "file", "path": "./tls/cproxy-h2-ca.key"},
+            "bad_escape": {"type": "file", "path": "../secret.yaml"},
+            "bad_ssrf": {"type": "http", "url": "http://100.64.0.1/rules.yaml", "path": "./ruleset/x.yaml"},
+            "good": {"type": "file", "path": "./ruleset/ok.yaml"},
+        },
+        "proxy-providers": {
+            "existing": {"type": "file", "path": "./ruleset/hijack.yaml"},
+        },
+    }
+    existing = {
+        "proxy-providers": {
+            "existing": {"type": "file", "path": "./providers/local.yaml"},
+        }
+    }
+    _sanitize_subscription_providers(merged, existing)
+    assert list(merged["rule-providers"].keys()) == ["good"]
+    assert merged["proxy-providers"]["existing"]["path"] == "./providers/local.yaml"
+
+
+def test_runtime_chinamax_no_resolve_stripe_removed_conflict_and_clearcut(tmp_path: Path):
+    from cproxy.backend.runtime import CHINAMAX_RULE, RuntimeBackend, _is_ai_conflict_rule
+
+    assert CHINAMAX_RULE == "RULE-SET,ChinaMax,DIRECT,no-resolve"
+    chinamax = Path(__file__).resolve().parents[1] / "src" / "cproxy" / "data" / "ruleset" / "ChinaMax.yml"
+    assert "DOMAIN-KEYWORD,stripe" not in chinamax.read_text(encoding="utf-8")
+    assert _is_ai_conflict_rule("DOMAIN-SUFFIX,openai.com,PROXY,no-resolve") is True
+
+    paths = _make_paths(tmp_path)
+    config_file(paths).parent.mkdir(parents=True, exist_ok=True)
+    config_file(paths).write_text(
+        yaml.safe_dump(
+            {
+                "block-google-clearcut": False,
+                "ai-manual-prefer": ["US"],
+                "proxies": [
+                    {
+                        "name": "🇺🇸US-IEPL 01",
+                        "type": "ss",
+                        "server": "1.1.1.1",
+                        "port": 443,
+                        "cipher": "aes-128-gcm",
+                        "password": "x",
+                    },
+                    {
+                        "name": "🇺🇸US-1X 01",
+                        "type": "ss",
+                        "server": "1.1.1.2",
+                        "port": 443,
+                        "cipher": "aes-128-gcm",
+                        "password": "x",
+                    },
+                    {
+                        "name": "🇸🇬SG-1X 01",
+                        "type": "ss",
+                        "server": "2.2.2.1",
+                        "port": 443,
+                        "cipher": "aes-128-gcm",
+                        "password": "x",
+                    },
+                ],
+                "proxy-groups": [{"name": "PROXY", "type": "select", "proxies": ["🇺🇸US-IEPL 01", "🇺🇸US-1X 01"]}],
+                "rules": ["RULE-SET,ChinaMax,DIRECT", "MATCH,PROXY"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rt = RuntimeBackend(paths).render_runtime()
+    data = yaml.safe_load(rt.read_text(encoding="utf-8"))
+    assert "DOMAIN,play.googleapis.com,REJECT" not in data["rules"]
+    assert "RULE-SET,ChinaMax,DIRECT,no-resolve" in data["rules"]
+    assert "RULE-SET,ChinaMax,DIRECT" not in data["rules"]
+    manual = next(g for g in data["proxy-groups"] if g["name"] == "AI-MANUAL")
+    assert manual["proxies"].index("🇺🇸US-1X 01") < manual["proxies"].index("🇺🇸US-IEPL 01")
+
+
+def test_verge_script_protection_const_injection_and_verge_dir_persist(tmp_path: Path):
+    from cproxy.services.rules import add_custom_rule
+    from cproxy.services.verge import (
+        configured_verge_dir,
+        init_verge_config,
+        inject_verge_global_script,
+        render_verge_preprocess_script,
+    )
+
+    verge_dir = tmp_path / "custom-verge"
+    (verge_dir / "profiles").mkdir(parents=True)
+    (verge_dir / "clash-verge.yaml").write_text("mixed-port: 7899\nexternal-controller: 127.0.0.1:9099\n", encoding="utf-8")
+    (verge_dir / "profiles.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "current": "sub1",
+                "chain": [],
+                "items": [
+                    {"uid": "sub1", "type": "remote", "option": {"script": "prof_js"}},
+                    {"uid": "prof_js", "type": "script", "file": "profile-only.js"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (verge_dir / "profiles" / "profile-only.js").write_text("// keep me\n", encoding="utf-8")
+
+    paths = _make_paths(tmp_path)
+    init_verge_config(paths, verge_dir=verge_dir)
+    assert configured_verge_dir(paths) == verge_dir
+
+    cfg = yaml.safe_load(config_file(paths).read_text(encoding="utf-8"))
+    cfg["max-ai-multiplier"] = 2.0
+    cfg["verge-game-direct"] = True
+    cfg["block-google-clearcut"] = False
+    config_file(paths).write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+    add_custom_rule(paths, "perplexity.ai", "ai")
+
+    rendered = render_verge_preprocess_script(paths)
+    assert "const MAX_AI_MULTIPLIER = 2.0;" in rendered
+    assert "const ENABLE_GAME_DIRECT_RULES = true;" in rendered
+    assert "const BLOCK_GOOGLE_CLEARCUT = false;" in rendered
+    assert "DOMAIN-SUFFIX,perplexity.ai,AI-MANUAL" in rendered
+
+    js_path, enabled = inject_verge_global_script(verge_dir, paths=paths)
+    assert enabled is True
+    assert js_path.name != "profile-only.js"
+    assert (verge_dir / "profiles" / "profile-only.js").read_text(encoding="utf-8") == "// keep me\n"
+
+
+def test_why_final_geoip_keepalive_chain_and_exact_host_process(tmp_path: Path, monkeypatch):
+    from cproxy.backend.models import ProxyGroup
+    from cproxy.services.why import explain_route
+
+    paths = _make_paths(tmp_path)
+    (paths.data_dir / "runtime.yaml").parent.mkdir(parents=True, exist_ok=True)
+    (paths.data_dir / "runtime.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "rules": [
+                    "AND,((DOMAIN,daily-cloudcode-pa.googleapis.com),(NETWORK,TCP)),AI-GEMINI-KEEPALIVE",
+                    "PROCESS-NAME,codex.exe,AI-MANUAL",
+                    "GEOIP,LAN,DIRECT,no-resolve",
+                    "GEOIP,CN,DIRECT,no-resolve",
+                    "FINAL,Proxy",
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "cproxy.services.why.APIBackend.get_groups",
+        lambda self, **kw: {
+            "AI-GEMINI-KEEPALIVE": ProxyGroup("AI-GEMINI-KEEPALIVE", "Fallback", "H2-KEEPALIVE", ["H2-KEEPALIVE", "AI-GEMINI"]),
+            "H2-KEEPALIVE": ProxyGroup("H2-KEEPALIVE", "HTTP", "-", [], delay=2, alive=True),
+            "AI-GEMINI": ProxyGroup("AI-GEMINI", "Fallback", "KR-01", ["KR-01"]),
+            "KR-01": ProxyGroup("KR-01", "VLESS", "-", [], delay=120, alive=True),
+            "Proxy": ProxyGroup("Proxy", "Selector", "JP-01", ["JP-01"]),
+            "JP-01": ProxyGroup("JP-01", "VLESS", "-", [], delay=80, alive=True),
+        },
+    )
+    # Only a child subdomain active connection exists; must NOT auto-adopt codex.exe for parent example.com
+    monkeypatch.setattr(
+        "cproxy.services.why.APIBackend.get_connections",
+        lambda self: {"connections": [{"metadata": {"host": "sub.example.com", "process": "codex.exe"}, "chains": ["JP-01"]}]},
+    )
+
+    rep_ka = explain_route(paths, "daily-cloudcode-pa.googleapis.com")
+    assert rep_ka.chain == ["AI-GEMINI-KEEPALIVE", "H2-KEEPALIVE", "AI-GEMINI", "KR-01"]
+    assert rep_ka.exit_node == "KR-01"
+
+    assert explain_route(paths, "192.168.1.5").policy_group == "DIRECT"
+    assert explain_route(paths, "foo.cn").matched_rule == "FINAL,Proxy"
+    assert explain_route(paths, "example.com").process is None
+
+
+def test_doctor_and_benchmark_verge_mode_and_cli_json_contracts(tmp_path: Path, monkeypatch, capsys):
+    from cproxy import cli
+    from cproxy.completion import _values_for
+    from cproxy.doctor import run_doctor
+    from cproxy.services.benchmark import evaluate_providers
+    from cproxy.services.rules import add_custom_rule
+
+    paths = _make_paths(tmp_path)
+    verge_dir = tmp_path / "verge"
+    verge_dir.mkdir(parents=True)
+    (verge_dir / "clash-verge.yaml").write_text(
+        yaml.safe_dump({"proxies": [{"name": "🇺🇸US-1X", "type": "ss", "server": "1.1.1.1", "port": 443}]}),
+        encoding="utf-8",
+    )
+    config_file(paths).parent.mkdir(parents=True, exist_ok=True)
+    config_file(paths).write_text(
+        yaml.safe_dump({"verge-mode": True, "verge-dir": str(verge_dir), "external-controller": "127.0.0.1:9097"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("cproxy.doctor.APIBackend.version", lambda self: {"version": "1.19.0"})
+    doc = run_doctor(paths)
+    check_map = {c["name"]: c["status"] for c in doc["checks"]}
+    assert check_map["Verge 运行配置"] == "正常"
+    assert "GeoIP 数据" not in check_map
+
+    monkeypatch.setattr("cproxy.services.benchmark.APIBackend.get_groups", lambda self, **kw: {})
+    cards = evaluate_providers(paths)
+    assert cards and cards[0].total_nodes == 1
+
+    add_custom_rule(paths, "example.org", "ai")
+    assert "example.org" in _values_for(paths, "rule-target", "rule", ["remove"])
+
+    monkeypatch.setattr(cli, "default_paths", lambda: paths)
+    assert cli.run(["tun", "status", "--apply"]) == 2
+    assert cli.run(["security-check", "--json"]) in (0, 1)
+    assert '"schema_version": 1' in capsys.readouterr().out
+

@@ -7,9 +7,37 @@ import threading
 from dataclasses import dataclass
 from datetime import UTC
 from pathlib import Path
+from typing import Any
 
 import yaml
 
+from ..ai_registry import (
+    AI_AUTO_GROUP as AI_AUTO_GROUP,
+)
+from ..ai_registry import (
+    AI_CLAUDE_GROUP as AI_CLAUDE_GROUP,
+)
+from ..ai_registry import (
+    AI_CLAUDE_KEEPALIVE_GROUP as AI_CLAUDE_KEEPALIVE_GROUP,
+)
+from ..ai_registry import (
+    AI_GEMINI_GROUP as AI_GEMINI_GROUP,
+)
+from ..ai_registry import (
+    AI_GEMINI_KEEPALIVE_GROUP as AI_GEMINI_KEEPALIVE_GROUP,
+)
+from ..ai_registry import (
+    AI_MANUAL_GROUP as AI_MANUAL_GROUP,
+)
+from ..ai_registry import (
+    AI_MANUAL_KEEPALIVE_GROUP as AI_MANUAL_KEEPALIVE_GROUP,
+)
+from ..ai_registry import (
+    AI_SG_GROUP as AI_SG_GROUP,
+)
+from ..ai_registry import (
+    AI_US_GROUP as AI_US_GROUP,
+)
 from ..config import (
     AppPaths,
     _YamlLoader,
@@ -33,15 +61,6 @@ from ..snapshots import snapshot_file
 from .api import APIBackend
 from .models import ProxyGroup
 
-AI_MANUAL_GROUP = "AI-MANUAL"
-AI_AUTO_GROUP = "AI-AUTO"
-AI_US_GROUP = "AI-US"
-AI_SG_GROUP = "AI-SG"
-AI_GEMINI_GROUP = "AI-GEMINI"
-AI_CLAUDE_GROUP = "AI-CLAUDE"
-AI_MANUAL_KEEPALIVE_GROUP = "AI-MANUAL-KEEPALIVE"
-AI_GEMINI_KEEPALIVE_GROUP = "AI-GEMINI-KEEPALIVE"
-AI_CLAUDE_KEEPALIVE_GROUP = "AI-CLAUDE-KEEPALIVE"
 AI_REGION_JP = "🇯🇵 Japan"
 AI_REGION_US = "🇺🇸 United States"
 AI_REGION_SG = "🇸🇬 Singapore"
@@ -63,7 +82,7 @@ AI_STATUS_GROUPS = (
     AI_GEMINI_GROUP,
     AI_CLAUDE_GROUP,
 )
-CHINAMAX_RULE = "RULE-SET,ChinaMax,DIRECT"
+CHINAMAX_RULE = "RULE-SET,ChinaMax,DIRECT,no-resolve"
 CHINAMAX_PROVIDER = {
     "type": "file",
     "behavior": "classical",
@@ -123,12 +142,12 @@ def _is_ai_conflict_rule(rule: object, ai_group: str = AI_MANUAL_GROUP) -> bool:
         hit = domain in AI_PROCESS_NAMES or domain.startswith("^agy")
     else:
         return False
-    # 末段为目标组（no-resolve 等修饰符位于中间）
+    # 目标组位于第 3 段（no-resolve 等修饰符位于目标组之后）
     keepalive_targets = frozenset(
         {"H2-KEEPALIVE", "AI-MANUAL-KEEPALIVE", "AI-GEMINI-KEEPALIVE", "AI-CLAUDE-KEEPALIVE"}
     )
     allowed = (AI_POLICY_GROUPS | keepalive_targets) if ai_group in AI_POLICY_GROUPS else frozenset({ai_group})
-    return hit and parts[-1] not in allowed
+    return hit and parts[2] not in allowed
 
 EMOJI_REGION_GROUPS = frozenset({AI_REGION_JP, AI_REGION_US, AI_REGION_SG})
 AI_REGION_CODE_BY_GROUP = {
@@ -156,17 +175,27 @@ def is_stream_fragile_proxy(proxy: dict | None, name: str = "") -> bool:
     return flow == "xtls-rprx-vision" and network not in {"ws", "grpc"}
 
 
-def _prefer_non_iepl_nodes(proxies: list, proxy_map: dict[str, dict] | None = None) -> list:
+def _prefer_non_iepl_nodes(
+    proxies: list,
+    proxy_map: dict[str, dict] | None = None,
+    prefer: list | None = None,
+) -> list:
     """区域组把非易断流节点（1X / ws / grpc 等）排在 IEPL 及裸 vision 节点前面。
 
     Antigravity Cloud Code 的 streamGenerateContent 既按出口 IP 校验地区，又对
     长连接保活敏感；把非 IEPL / 非裸 vision 节点排前面作为热重载/冷启动默认出口。
+    用户在 `prefer` 中显式钉选的精确节点名保留原位，裸地区码仍优先非易断流节点。
     """
     names = [str(item) for item in proxies if item]
+    pinned = {
+        str(item).strip()
+        for item in (prefer or [])
+        if item and normalize_prefer_region_code(str(item)) is None
+    }
     fragile = [
         name
         for name in names
-        if is_stream_fragile_proxy((proxy_map or {}).get(name), name)
+        if name not in pinned and is_stream_fragile_proxy((proxy_map or {}).get(name), name)
     ]
     fragile_set = set(fragile)
     other = [name for name in names if name not in fragile_set]
@@ -499,7 +528,7 @@ def _collect_non_iepl_ai_nodes(
     for code in region_order:
         ordered.extend(_prefer_non_iepl_nodes(buckets[code], proxy_by_name))
     ordered = _prefer_non_iepl_nodes(ordered, proxy_by_name)
-    return apply_prefer_order(ordered, prefer)
+    return _prefer_non_iepl_nodes(apply_prefer_order(ordered, prefer), proxy_by_name, prefer)
 
 
 def _collect_gemini_nodes(
@@ -619,6 +648,7 @@ def _order_manual_candidates(
     order: list | None,
     *,
     max_mult: float = DEFAULT_MAX_AI_MULTIPLIER,
+    proxy_map: dict[str, dict] | None = None,
 ) -> list[str]:
     """按「用户钉选（节点名/地区码）→ 实测稳定度序 → 静态地区兜底」排 AI 叶子候选，并将高倍率节点沉底。
 
@@ -640,7 +670,7 @@ def _order_manual_candidates(
         add(name)
     for name in leaves:
         add(name)
-    ordered = apply_prefer_order(base, prefer)
+    ordered = _prefer_non_iepl_nodes(apply_prefer_order(base, prefer), proxy_map, prefer)
     return _deprioritize_high_multiplier(ordered, max_mult=max_mult, prefer=prefer)
 
 
@@ -692,19 +722,33 @@ def _sanitize_auto_groups(groups: list) -> None:
             stagger_idx += 1
 
 
-def _normalize_ip_cidr_rule(rule: object) -> object:
-    """为裸 3 段 IP-CIDR / IP-CIDR6 规则补齐 `,no-resolve`。
+_OPENAI_SUB_RULESETS = frozenset({"openai", "openai-site", "openai-ip"})
+_CLAUDE_SUB_RULESETS = frozenset({"claude", "claude-site", "claude-ip", "anthropic", "anthropic-site"})
 
-    订阅规则常在 GEOIP,CN,DIRECT,no-resolve 之前放一串裸 `IP-CIDR,192.168.0.0/16,DIRECT` 等，
-    缺省 `no-resolve` 会迫使 mihomo 在匹配到该条时先对域名发起本地 DNS 解析，既拖慢首包又使
-    后续 `no-resolve` 失效。
-    """
+
+def _normalize_ip_cidr_rule(
+    rule: object,
+    ip_rule_providers: frozenset[str] = frozenset(),
+) -> object:
+    """规范化订阅规则：OpenAI/Claude RULE-SET 归口至 AI 策略组，裸 IP/GEOIP/IP-RULE-SET 补齐 `,no-resolve`。"""
     if not isinstance(rule, str):
         return rule
     parts = [item.strip() for item in rule.split(",")]
-    if len(parts) == 3 and parts[0].upper() in {"IP-CIDR", "IP-CIDR6"}:
-        return f"{parts[0]},{parts[1]},{parts[2]},no-resolve"
-    return rule
+    if len(parts) < 3:
+        return rule
+    rtype = parts[0].upper()
+    payload_lower = parts[1].lower()
+    if rtype == "RULE-SET":
+        if payload_lower in _OPENAI_SUB_RULESETS:
+            parts[2] = AI_MANUAL_GROUP
+        elif payload_lower in _CLAUDE_SUB_RULESETS:
+            parts[2] = AI_CLAUDE_GROUP
+    if len(parts) == 3 and (
+        rtype in {"IP-CIDR", "IP-CIDR6", "GEOIP"}
+        or (rtype == "RULE-SET" and (payload_lower in ip_rule_providers or bool(re.search(r"(?:^|[-_])ip$", payload_lower))))
+    ):
+        parts.append("no-resolve")
+    return ",".join(parts)
 
 
 def _collect_match_nodes(
@@ -839,15 +883,69 @@ def _reshape_match_country_groups(data: dict, groups: list, group_map: dict[str,
         match_group["proxies"] = rebuilt
 
 
+_FOREIGN_DNS_RE = re.compile(
+    r"(?:^|//|@)(?:1\.1\.1\.1|1\.0\.0\.1|8\.8\.8\.8|8\.8\.4\.4|9\.9\.9\.9|149\.112\.112\.112|"
+    r"208\.67\.222\.222|208\.67\.220\.220)(?:[:/#?]|$)|cloudflare-dns\.com|dns\.google|dns\.quad9\.net|opendns\.com",
+    re.IGNORECASE,
+)
+_SELF_LOOP_DNS_RE = re.compile(
+    r"(?:^|//|@)(?:127\.\d+\.\d+\.\d+|0\.0\.0\.0|localhost|\[?::1?\]?)(?:[:/#?]|$)",
+    re.IGNORECASE,
+)
+_IPV6_LITERAL_DNS_RE = re.compile(
+    r"^(?:(?:udp|tcp|tls|quic)://)?\[?[0-9a-fA-F:]*:[0-9a-fA-F:]*:[0-9a-fA-F:]+\]?(?::\d+)?(?:/.*)?$"
+)
+_TRUSTED_DOMESTIC_DNS_RE = re.compile(
+    r"^(?:(?:udp|tcp|tls|quic|https|h3)://)?(?:system|223\.5\.5\.5|223\.6\.6\.6|119\.29\.29\.29|119\.28\.28\.28|"
+    r"120\.53\.53\.53|114\.114\.114\.114|114\.114\.115\.115|180\.76\.76\.76|1\.12\.12\.12|180\.184\.1\.1|"
+    r"180\.184\.2\.2|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|"
+    r"(?:[a-z0-9-]+\.)*(?:alidns\.com|doh\.pub|dnspod\.cn|360\.cn))(?::\d+)?(?:/[^#]*)?$",
+    re.IGNORECASE,
+)
+
+
+def _is_trusted_domestic_dns_entry(entry: object) -> bool:
+    item = str(entry or "").strip()
+    return bool(
+        item
+        and "#" not in item
+        and not _SELF_LOOP_DNS_RE.search(item)
+        and not _FOREIGN_DNS_RE.search(item)
+        and not _IPV6_LITERAL_DNS_RE.match(item)
+        and _TRUSTED_DOMESTIC_DNS_RE.match(item)
+    )
+
+
 def _sanitize_dns_fallback_filter(data: dict) -> None:
-    # 部分订阅的 dns.fallback-filter.geosite 依赖 GeoSite.dat；该文件在本地
-    # 时常损坏或下载超时，会导致 mihomo 启动卡住。清理该字段以保持启动稳定。
+    # 部分订阅的 dns.fallback-filter.geosite 依赖 GeoSite.dat，会导致 mihomo 启动卡住；
+    # Fake-IP 模式下同时清理境外/自环 nameserver 与 nameserver-policy，并移除 fallback/fallback-filter 与 respect-rules。
     dns = data.get("dns")
     if not isinstance(dns, dict):
         return
     fallback_filter = dns.get("fallback-filter")
     if isinstance(fallback_filter, dict):
         fallback_filter.pop("geosite", None)
+    enhanced_mode = str(dns.get("enhanced-mode") or "").strip().lower()
+    if not enhanced_mode or enhanced_mode == "fake-ip":
+        raw_ns = dns.get("nameserver")
+        if isinstance(raw_ns, list) and raw_ns:
+            kept_ns = [str(item).strip() for item in raw_ns if _is_trusted_domestic_dns_entry(item)]
+            dns["nameserver"] = kept_ns or ["https://223.5.5.5/dns-query", "https://120.53.53.53/dns-query"]
+        ns_policy = dns.get("nameserver-policy")
+        if isinstance(ns_policy, dict):
+            cleaned_policy: dict[str, Any] = {}
+            for key, val in ns_policy.items():
+                vals = val if isinstance(val, list) else [val]
+                kept_vals = [str(item).strip() for item in vals if _is_trusted_domestic_dns_entry(item)]
+                if kept_vals:
+                    cleaned_policy[key] = kept_vals if isinstance(val, list) else kept_vals[0]
+            if cleaned_policy:
+                dns["nameserver-policy"] = cleaned_policy
+            else:
+                dns.pop("nameserver-policy", None)
+        dns.pop("fallback", None)
+        dns.pop("fallback-filter", None)
+        dns["respect-rules"] = False
 
 
 _WS_CACHE_LOCK = threading.Lock()
@@ -1540,8 +1638,9 @@ class RuntimeBackend:
             active_bans,
             keep_fallback=False,
         )
+        proxy_by_name = _proxy_map(data.get("proxies"))
         gemini_proxies = _order_manual_candidates(
-            gemini_leaves, gemini_prefer, gemini_order, max_mult=max_ai_mult
+            gemini_leaves, gemini_prefer, gemini_order, max_mult=max_ai_mult, proxy_map=proxy_by_name
         ) + _deprioritize_high_multiplier(
             [n for n in extra_gemini_nodes if n not in gemini_leaves], max_mult=max_ai_mult
         )
@@ -1574,7 +1673,7 @@ class RuntimeBackend:
             keep_fallback=False,
         )
         claude_proxies = _order_manual_candidates(
-            claude_leaves, claude_prefer, claude_order, max_mult=max_ai_mult
+            claude_leaves, claude_prefer, claude_order, max_mult=max_ai_mult, proxy_map=proxy_by_name
         ) + _deprioritize_high_multiplier(
             [n for n in extra_claude_nodes if n not in claude_leaves], max_mult=max_ai_mult
         )
@@ -1593,8 +1692,12 @@ class RuntimeBackend:
         if not isinstance(manual_prefer, list):
             manual_prefer = []
         manual_order = _load_ai_manual_order(self.paths)
-        us_ordered = _order_manual_candidates(us_proxies, manual_prefer, manual_order, max_mult=max_ai_mult)
-        sg_ordered = _order_manual_candidates(sg_proxies, manual_prefer, manual_order, max_mult=max_ai_mult)
+        us_ordered = _order_manual_candidates(
+            us_proxies, manual_prefer, manual_order, max_mult=max_ai_mult, proxy_map=proxy_by_name
+        )
+        sg_ordered = _order_manual_candidates(
+            sg_proxies, manual_prefer, manual_order, max_mult=max_ai_mult, proxy_map=proxy_by_name
+        )
         manual_leaves: list[str] = []
         for pool in (
             us_proxies,
@@ -1620,7 +1723,9 @@ class RuntimeBackend:
             active_bans,
             keep_fallback=False,
         )
-        manual_ordered = _order_manual_candidates(manual_leaves, manual_prefer, manual_order, max_mult=max_ai_mult)
+        manual_ordered = _order_manual_candidates(
+            manual_leaves, manual_prefer, manual_order, max_mult=max_ai_mult, proxy_map=proxy_by_name
+        )
         manual_candidates = (
             manual_ordered
             + _deprioritize_high_multiplier(
@@ -1730,17 +1835,22 @@ class RuntimeBackend:
                 )
             data["proxies"] = raw_proxies
 
+        browser_exclusions = (
+            "(OR,((PROCESS-NAME,chrome),(PROCESS-NAME,chrome.exe),(PROCESS-NAME,google-chrome),"
+            "(PROCESS-NAME,chromium),(PROCESS-NAME,msedge.exe),(PROCESS-NAME,firefox),"
+            "(PROCESS-NAME,firefox.exe),(PROCESS-NAME,brave),(PROCESS-NAME,brave.exe)))"
+        )
         h2_keepalive_rule = (
             "AND,((OR,((DOMAIN,daily-cloudcode-pa.googleapis.com),(DOMAIN,aicode.googleapis.com))),"
             f"(NETWORK,TCP),(NOT,((IN-TYPE,SOCKS5)))),{AI_GEMINI_KEEPALIVE_GROUP}"
         )
         codex_keepalive_rule = (
             "AND,((OR,((DOMAIN,chatgpt.com),(DOMAIN,ws.chatgpt.com),(DOMAIN,api.openai.com))),(NETWORK,TCP),"
-            f"(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN)))),{AI_MANUAL_KEEPALIVE_GROUP}"
+            f"(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN))),(NOT,({browser_exclusions}))),{AI_MANUAL_KEEPALIVE_GROUP}"
         )
         claude_keepalive_rule = (
             "AND,((DOMAIN,api.anthropic.com),(NETWORK,TCP),"
-            f"(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN)))),{AI_CLAUDE_KEEPALIVE_GROUP}"
+            f"(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN))),(NOT,({browser_exclusions}))),{AI_CLAUDE_KEEPALIVE_GROUP}"
         )
         # 大流量开发下载源、国产大模型 API 与本机/局域网直连：必须排在 PROCESS-NAME,agy/codex 之前，
         # 避免 TUN/透明代理下 agy/codex 访问国产模型、PyPI/npm 或局域网 MCP 被误劫持进 AI-MANUAL
@@ -1771,10 +1881,8 @@ class RuntimeBackend:
             # 精确子域不够：agy 实际打 daily-cloudcode-pa.googleapis.com、
             # oauth2.googleapis.com、antigravity.google、antigravity-unleash.goog。
             f"DOMAIN-SUFFIX,google.com,{AI_GEMINI_GROUP}",
-            # 拦截 Google Clearcut 客户端遥测大包上传（5 个并发 agy 进程向 play.googleapis.com/log 持续上传
-            # 数十 MB 缓冲日志，会彻底吃满阿里云 ECS 1Mbps 出站公网带宽，导致 daily-cloudcode-pa.googleapis.com
-            # 的 1.3MB 上下文 POST 请求因上行饥饿超过 60s 被服务端 EOF 掐断；本地 REJECT 零公网带宽消耗）。
-            "DOMAIN,play.googleapis.com,REJECT",
+            # 拦截 Google Clearcut 客户端遥测大包上传（可通过 config.yaml `block-google-clearcut: false` 关闭）
+            *(["DOMAIN,play.googleapis.com,REJECT"] if bool(data.get("block-google-clearcut", True)) else []),
             *([h2_keepalive_rule] if h2_keepalive_active else []),
             f"DOMAIN-SUFFIX,googleapis.com,{AI_GEMINI_GROUP}",
             f"DOMAIN-SUFFIX,googleusercontent.com,{AI_GEMINI_GROUP}",
@@ -1850,9 +1958,10 @@ class RuntimeBackend:
             "DOMAIN-SUFFIX,cursor.sh,DIRECT",
             # 被墙域名直连导致浏览器安全浏览反复超时，删除后回落 MATCH 走代理
             "DOMAIN,safebrowsing.googleapis.com,DIRECT",
-            # 裸 GEOIP 位于注入规则之前会强制域名真实解析（首连延迟 + DNS 泄漏），
+            # 裸 GEOIP / 裸 ChinaMax 会强制域名真实解析（首连延迟 + DNS 泄漏），
             # 末尾 no-resolve 版本已兜底
             "GEOIP,CN,DIRECT",
+            "RULE-SET,ChinaMax,DIRECT",
             "AND,((DOMAIN,daily-cloudcode-pa.googleapis.com),(IN-TYPE,HTTP)),H2-KEEPALIVE",
             "AND,((DOMAIN,daily-cloudcode-pa.googleapis.com),(NOT,((IN-TYPE,SOCKS5)))),H2-KEEPALIVE",
             "AND,((OR,((DOMAIN,chatgpt.com),(DOMAIN,ws.chatgpt.com))),(NETWORK,TCP),(OR,((IN-TYPE,HTTP),(IN-TYPE,TUN)))),H2-KEEPALIVE",
@@ -1868,14 +1977,25 @@ class RuntimeBackend:
             claude_keepalive_rule,
         }
 
+        ip_rule_providers = frozenset(
+            str(rp_name).strip().lower()
+            for rp_name, rp_cfg in rule_providers.items()
+            if (
+                isinstance(rp_cfg, dict)
+                and str(rp_cfg.get("behavior") or "").strip().lower() == "ipcidr"
+            )
+            or bool(re.search(r"(?:^|[-_])ip$", str(rp_name).strip().lower()))
+        )
+        geoip_cn_re = re.compile(r"^GEOIP,\s*cn,\s*DIRECT(?:\s*,\s*no-resolve)?$", re.IGNORECASE)
+        normalized_rules = [_normalize_ip_cidr_rule(rule, ip_rule_providers) for rule in rules]
         clean_rules = [
-            _normalize_ip_cidr_rule(rule)
-            for rule in rules
-            if _normalize_ip_cidr_rule(rule) not in user_custom_rules
-            and _normalize_ip_cidr_rule(rule) not in ai_rules
+            rule
+            for rule in normalized_rules
+            if rule not in user_custom_rules
+            and rule not in ai_rules
             and not _is_ai_conflict_rule(rule)
             and rule not in stale_rules
-            and rule not in mainland_direct
+            and not (isinstance(rule, str) and geoip_cn_re.match(rule.strip()))
             and rule != CHINAMAX_RULE
         ]
 

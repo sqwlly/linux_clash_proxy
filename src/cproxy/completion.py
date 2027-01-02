@@ -231,6 +231,11 @@ def _values_for(paths: AppPaths, source: str, command: str, prior_args: list[str
                 return []
         return [item.name for item in list_snapshots(paths)]
     if source == "rule-target":
+        pos = _extract_positionals(command, prior_args)
+        if command == "rule" and pos and pos[0] == "remove":
+            from .services.rules import load_custom_rules
+
+            return [entry.value for entry in load_custom_rules(paths)]
         return []
     if source == "rule-policies":
         pos = _extract_positionals(command, prior_args)

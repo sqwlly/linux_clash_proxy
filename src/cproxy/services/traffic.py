@@ -5,7 +5,7 @@ import re
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..ai_registry import (
@@ -71,6 +71,9 @@ def _resolve_agy_process_label(connections: list[dict[str, Any]] | None = None) 
         chains = [str(x) for x in (conn.get("chains") or [])]
         if "H2-KEEPALIVE" in chains:
             meta = conn.get("metadata") or {}
+            host = str(meta.get("host") or "").strip().lower()
+            if host not in CLOUDCODE_KEEPALIVE_HOSTS:
+                continue
             raw = str(meta.get("processPath") or meta.get("process") or "").strip()
             norm = _normalize_process_label(raw)
             if norm and norm != "-" and not any(k in norm.lower() for k in ("cproxy", "python")):
@@ -89,8 +92,9 @@ def _conn_process(conn: dict[str, Any], agy_label: str | None = None) -> str:
     if not process:
         process = str(metadata.get("process") or "").strip()
     label = _normalize_process_label(process)
+    chains = [str(x) for x in (conn.get("chains") or [])]
     host = str(metadata.get("host") or "").strip().lower()
-    if any(k in label.lower() for k in ("cproxy", "python")):
+    if "H2-KEEPALIVE" in chains and any(k in label.lower() for k in ("cproxy", "python")):
         if host in CLOUDCODE_KEEPALIVE_HOSTS:
             return agy_label or _resolve_agy_process_label()
         if host in OPENAI_KEEPALIVE_HOSTS:
@@ -229,10 +233,13 @@ class TrafficService:
         conn = sqlite3.connect(db_path, timeout=10)
         conn.row_factory = sqlite3.Row
         if os.name != "nt":
-            try:
-                os.chmod(db_path, 0o600)
-            except OSError:
-                pass
+            for suffix in ("", "-wal", "-shm"):
+                sidecar = db_path.parent / f"{db_path.name}{suffix}"
+                if sidecar.exists():
+                    try:
+                        os.chmod(sidecar, 0o600)
+                    except OSError:
+                        pass
         try:
             mode_row = conn.execute("PRAGMA journal_mode").fetchone()
             current_mode = str(mode_row[0]).lower() if mode_row else ""
@@ -290,7 +297,7 @@ class TrafficService:
         now = datetime.now().astimezone()
         day = now.strftime("%Y-%m-%d")
         hour = now.strftime("%H")
-        now_text = now.isoformat(timespec="seconds")
+        now_text = now.astimezone(UTC).isoformat(timespec="seconds")
 
         with closing(self._connect()) as db:
             # 使用 BEGIN IMMEDIATE 在事务起点即获取写锁，避免 WAL 下多进程并发 collect()
@@ -375,7 +382,7 @@ class TrafficService:
                             f"DELETE FROM connections_seen WHERE id IN ({placeholders})",
                             tuple(batch),
                         )
-                cutoff = (now - SEEN_RETENTION).isoformat(timespec="seconds")
+                cutoff = (now - SEEN_RETENTION).astimezone(UTC).isoformat(timespec="seconds")
                 db.execute("DELETE FROM connections_seen WHERE last_seen < ?", (cutoff,))
                 db.execute(
                     "DELETE FROM traffic_samples WHERE day < ?",

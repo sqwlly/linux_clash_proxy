@@ -111,6 +111,23 @@ def record_cproxy_fixed_selection(paths: AppPaths, group_name: str, target_name:
         return prev
 
 
+def clear_cproxy_fixed_selection(paths: AppPaths, group_name: str) -> None:
+    """在首次 switch_group 失败时清除刚预先登记的 cproxy 基线，避免掩盖后续手动选择。"""
+    if group_name not in MANAGED_AI_PREFER_CONFIG_KEYS:
+        return
+    path = ai_prefer_sync_file(paths)
+    lock_path = path.with_name(f"{path.name}.lock")
+    with _PREFER_SYNC_LOCK, advisory_file_lock(lock_path):
+        state = _load_prefer_sync_state(paths)
+        synced = dict(state.get("synced_fixed") or {})
+        if group_name not in synced:
+            return
+        synced.pop(group_name, None)
+        state["synced_fixed"] = synced
+        state["updated_at"] = time.time()
+        _save_prefer_sync_state(paths, state)
+
+
 def _merge_prefer_sync_updates(paths: AppPaths, updates: dict[str, str]) -> None:
     """在跨进程建议锁下按组增量合并 synced_fixed，避免覆盖并发 rebalance/CLI 写入的其他组。"""
     if not updates:
@@ -145,21 +162,23 @@ def persist_manual_ai_prefer(
     cfg_path = config_file(paths)
     if not cfg_path.exists():
         return None
-    existing_cfg = read_config(paths)
-    if not isinstance(existing_cfg, dict):
-        return None
+    cfg_lock = cfg_path.with_name(f"{cfg_path.name}.lock")
+    with advisory_file_lock(cfg_lock):
+        existing_cfg = read_config(paths)
+        if not isinstance(existing_cfg, dict):
+            return None
 
-    old_prefer = _clean_prefer_list(existing_cfg.get(cfg_key))
-    new_prefer = merge_manual_prefer(old_prefer, node)
-    if not new_prefer:
-        return None
+        old_prefer = _clean_prefer_list(existing_cfg.get(cfg_key))
+        new_prefer = merge_manual_prefer(old_prefer, node)
+        if not new_prefer:
+            return None
 
-    changed = new_prefer != old_prefer
-    if changed:
-        merged = dict(existing_cfg)
-        merged[cfg_key] = new_prefer
-        rendered = yaml.safe_dump(merged, allow_unicode=True, sort_keys=False, default_flow_style=False)
-        atomic_write_text(cfg_path, rendered, mode=0o600)
+        changed = new_prefer != old_prefer
+        if changed:
+            merged = dict(existing_cfg)
+            merged[cfg_key] = new_prefer
+            rendered = yaml.safe_dump(merged, allow_unicode=True, sort_keys=False, default_flow_style=False)
+            atomic_write_text(cfg_path, rendered, mode=0o600)
 
     order_path = (
         ai_claude_order_file(paths)
@@ -184,12 +203,13 @@ def persist_manual_ai_prefer(
     if verge_dir is not None or bool(existing_cfg.get("verge-mode")):
         try:
             from .verge import (
+                configured_verge_dir,
                 discover_clash_verge_config,
                 export_verge_script,
                 inject_verge_global_script,
             )
 
-            target_dir = verge_dir or discover_clash_verge_config().source_dir
+            target_dir = verge_dir or configured_verge_dir(paths) or discover_clash_verge_config().source_dir
             if target_dir is not None and target_dir.is_dir():
                 inject_verge_global_script(target_dir, paths=paths)
             export_verge_script(paths.config_dir / "clash-verge-script.js", paths=paths)

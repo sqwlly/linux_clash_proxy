@@ -26,7 +26,7 @@ mkdir -p "$OUT_DIR"
 
 # 仅打包 git 已追踪文件，排除本地数据与内部审计/规划文档，防止未追踪凭据或内部报告混入发布包
 git -C "$ROOT_DIR" ls-files --cached -z \
-    | grep -zvE '^(\.data/|docs/plans/|deep-research-report\.md$|CODE_REVIEW\.md$)' \
+    | grep -zvE '^(\.data/|docs/plans/|docs/enterprise-tui/source-research-report\.md$|CODE_REVIEW\.md$)' \
     | tar -C "$ROOT_DIR" --null -czf "${OUT_DIR}/${ARCHIVE}" --files-from=-
 
 (

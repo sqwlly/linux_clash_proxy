@@ -51,6 +51,10 @@ def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
             fd_closed = True
             fh.write(data)
             fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
         if os.name != "nt":
             os.chmod(tmp_path, mode)
         replace_with_retry(tmp_path, path)
@@ -131,10 +135,16 @@ def advisory_file_lock(
     绝不静默在未持锁状态下继续执行写操作。
     """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    if sys.platform != "win32":
+    if sys.platform != "win32" and os.name != "nt":
         import fcntl
 
-        with lock_path.open("a+b") as lock_fh:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            lock_fh = os.fdopen(lock_fd, "r+b")
+        except Exception:
+            os.close(lock_fd)
+            raise
+        with lock_fh:
             if nonblocking:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             else:

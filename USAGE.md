@@ -64,7 +64,7 @@ cproxy rollback <快照名>             # 恢复指定快照（含 config 类快
 当前节点失效时自动切到延迟最低的节点：
 
 ```bash
-cproxy refresh --group SSRDOG
+cproxy refresh --group PROXY
 ```
 
 订阅更新只覆盖节点/规则等内容：安全相关键（`program-path`、`secret` 系列、
@@ -218,11 +218,11 @@ autoload -Uz compinit && compinit
 
 `cproxy switch` 不带参数时进入上下键选择。人读路径走这棵三层树；`cproxy list-groups` / `list-nodes` 默认也按这棵树显示（`cproxy group` 是 `list-groups` 的别名）。`--raw` / `--json` 仍输出 Mihomo 原始组名，供脚本使用：
 
-1. **用途入口**：默认流量（MATCH 指向的组，现在是 `CyberGuard`）、AI 出口（`AI-MANUAL`）、各附加订阅、`GLOBAL`（若有）。`AI-US` / `AI-SG` 只给自动策略用，不在这一层。
+1. **用途入口**：默认流量（MATCH 指向的主出口组，如 `PROXY`）、AI 出口（`AI-MANUAL` / `AI-GEMINI` / `AI-CLAUDE`）、各附加订阅、`GLOBAL`（若有）。`AI-US` / `AI-SG` 只给自动策略用，不在这一层。
 2. **地区 / 自动**：该入口下的国家选择器和自动策略。`Enter` 进入 selector 地区；`url-test` / `fallback`（自动）直接切过去。AI 出口这一层的国家是按节点分桶，没有第二套 `🇯🇵 Japan` 组。
 3. **节点**：该地区下的真实节点。面板信息节点（剩余流量 / 套餐到期）已剔除，用量看 `cproxy status` 的订阅区块。
 
-默认流量用中文国家组（`日本` / `美国` 等）；AI 出口直接挂对应节点。两者不共用 selector，改默认流量的日本节点不会连带改 AI 出口。附加订阅与主订阅同级——切附加订阅只改该组，不会改 MATCH。要把某家机场当默认出口，应在「默认流量」那一层选节点，而不是把入口挂进 CyberGuard。TUI 导入附加订阅默认不填挂载目标。
+默认流量用中文国家组（`日本` / `美国` 等）；AI 出口直接挂对应节点。两者不共用 selector，改默认流量的日本节点不会连带改 AI 出口。附加订阅与主订阅同级——切附加订阅只改该组，不会改 MATCH。要把某家机场当默认出口，应在「默认流量」那一层选节点，而不是把入口挂进主出口组。TUI 导入附加订阅默认不填挂载目标。
 
 **基本操作：**
 - `↑↓` 或 `j k` 移动光标，`Enter` 确认
@@ -290,7 +290,7 @@ cproxy test-group "AI-AUTO" --raw
 
 - `current/list-groups/list-nodes`：API 优先，API 不可达时回退 `runtime.yaml`
 - `ai-status/test-group/switch`：只依赖 API
-- `ai-status` 默认还会通过本地代理探测 `chatgpt.com`、`api.openai.com/v1/models` 与 Gemini API。面板以三张表给出：**AI 出口**（通用 / 备用 / Gemini 的节点、延迟、状态）、**连通性**、**候选池**（各池的候选数与当前指向，只讲拓扑不列延迟）。探测失败只做 1 次重试（单次 3 秒）——看门狗另用更宽的预算（8 秒 × 2 次），因为误判会触发真实切换
+- `ai-status` 默认还会通过本地代理探测 `chatgpt.com`、`api.openai.com/v1/models` 与 Gemini API。面板以三张表给出：**AI 出口**（通用 / 备用 / Gemini / Claude 的节点、延迟、状态）、**连通性**、**候选池**（各池的候选数与当前指向，只讲拓扑不列延迟）。探测失败只做 1 次重试（单次 3 秒）——看门狗另用更宽的预算（5 秒 × 2 次），因为误判会触发真实切换
 
 如需覆盖探测地址或调整面板的探测预算：
 
@@ -433,11 +433,13 @@ cproxy migrate-from-legacy /root/clash_proxy
 - 进程路径按需压缩（`$HOME` → `~`，超长时跳过 `node_modules`/`bin`/版本号等
   噪声段、保留辨识尾段并前缀 `…/`）
 
-`status` 的 `资源` 区块展示 `连接数`/`运行时间`/`内存`/`日志`，
-其中后三项来自本机 `/proc` 只读采集，取不到时该行自动省略（不影响其余输出）。
-`路径` 区块在运行实例加载的 runtime 内容已落后于磁盘当前版本时，多显示一行
+`status` 的 `摘要 · 核心运行 (资源与路径)` 区块展示 `连接`/`运行时间`/`内存`/`日志`，
+其中后三项来自本机 `/proc`（或 Windows `ctypes`）只读采集，取不到时该项自动省略（不影响其余输出）。
+当运行实例加载的 runtime 内容已落后于磁盘当前版本时，多显示一行
 `配置时效    运行实例未跟随最近一次 render`（比对启动时记录的内容指纹，
 路径恒定故不能靠路径差异判断）。
+
+常用运维命令补充：`cproxy verge`（Clash Verge 旁路状态/安装/守护）、`cproxy why`（规则命中追踪）、`cproxy ban` / `unban`（节点屏蔽）、`cproxy rule`（自定义置顶规则）、`cproxy flush`（清理陈旧连接）、`cproxy benchmark`（订阅健康评分卡），均已支持 `--json` 输出结构化信封。
 
 着色规则：
 

@@ -90,7 +90,8 @@ def test_config_editor_valid_save_is_atomic_and_snapshotted(tmp_path):
             screen.action_save_config()
             await _wait_op_done(screen, pilot)
             assert yaml.safe_load(config_path.read_text(encoding="utf-8"))["mixed-port"] == 7891
-            assert config_path.stat().st_mode & 0o777 == 0o600
+            if os.name != "nt":
+                assert config_path.stat().st_mode & 0o777 == 0o600
             snapshots = list((paths.state_dir / "snapshots").glob("config-*.yaml"))
             assert len(snapshots) == 1
             assert snapshots[0].read_text(encoding="utf-8") == "mixed-port: 7890\n"

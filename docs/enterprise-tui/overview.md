@@ -4,7 +4,7 @@
 
 **Direct Evidence:** 当前仓库是 Python 项目，不做 Go/Bubble Tea 重写。`pyproject.toml` 声明 `requires-python = ">=3.11"`，可选 TUI 依赖为 `textual>=5.0`，命令入口为 `cproxy-tui = "cproxy.tui_launcher:main"`（经 launcher 转发，未安装 Textual 时给出安装提示而不是回溯）。
 
-**Direct Evidence:** `deep-research-report.md` 给出的 Go/Bubble Tea/Lip Gloss 方案是通用企业 TUI 蓝图，不是本仓库迁移要求。本仓库落地方式是把报告中的架构、测试、安全、运维和验收要求翻译到现有 **Python 3.11 + Textual + Mihomo External Controller** 项目。
+**Direct Evidence:** `docs/enterprise-tui/source-research-report.md` 给出的 Go/Bubble Tea/Lip Gloss 方案是通用企业 TUI 蓝图，不是本仓库迁移要求。本仓库落地方式是把报告中的架构、测试、安全、运维和验收要求翻译到现有 **Python 3.11 + Textual + Mihomo External Controller** 项目。
 
 **Non-goal:** 本轮不新增 Go module、不引入 Bubble Tea、不重写 `src/cproxy/tui`，也不把 Mihomo/Clash 内核静态链接进前端。
 
@@ -13,8 +13,8 @@
 | 层 | 当前拥有者 | Direct Evidence | 说明 |
 |---|---|---|---|
 | TUI shell | `src/cproxy/tui/app.py` | `CProxyApp` 使用 `TabbedContent` 组合 9 个页签：概览 / 节点 / 提供方 / 连接 / AI 路由 / 订阅 / 配置 / 代理环境 / 日志 | Textual 应用壳和跨页快捷键在这里 |
-| 页面组件 | `src/cproxy/tui/screens/*.py` | `DashboardScreen`、`ProxiesScreen`、`ProvidersScreen`、`ConnectionsScreen`、`AiRoutesScreen`、`SubscriptionsScreen`、`ConfigEditorScreen`、`SystemProxyScreen`、`LogsScreen` | 每个页面只处理本页面交互和状态展示 |
-| 服务层 | `src/cproxy/services/*.py` | `QueryService` 优先读取 API，API 不可用时回退 runtime；`DiagnosticsService` 封装连通性和 AI 探测；`ai_prefer` / `telemetry` / `h2_certs` / `ai_watch_proc` 各自独立 | TUI 与后端 IO 的窄接口 |
+| 页面组件 | `src/cproxy/tui/screens/*.py` | `DashboardScreen`、`ProxiesScreen`、`ProvidersScreen`、`ConnectionsScreen`、`AIRouteScreen`、`SubscriptionsScreen`、`ConfigEditorScreen`、`SystemProxyScreen`、`LogsScreen` | 每个页面只处理本页面交互和状态展示 |
+| 服务层 | `src/cproxy/services/*.py` | `QueryService` 优先读取 API，API 不可用时回退 runtime；`DiagnosticsService` 封装连通性和 AI 探测；`ai_prefer` / `telemetry` / `h2_certs` / `h2_ws` / `h2_bridge` / `verge_script` / `ai_watch_logs` / `ai_watch_conn` / `ai_watch_proc` 各自独立 | TUI 与后端 IO 的窄接口 |
 | Controller client | `src/cproxy/backend/api.py` | `APIBackend` 读取 `external-controller`（拒绝 `unix`/`pipe`），通过线程安全 Keep-Alive 连接池复用 TCP，对有 `secret` 的请求加 `Authorization: Bearer ...`，覆盖 `/proxies`、`/configs`、`/connections`、`/providers/*` | 带 Keep-Alive 连接池的同步 REST 客户端 |
 | Runtime config | `src/cproxy/backend/runtime.py` | `RuntimeBackend.render_runtime()` 读取用户 YAML，注入 AI 路由组和规则后写入 runtime YAML | 配置渲染与业务规则在后端层 |
 | Process owner | `src/cproxy/backend/process.py` | `ProcessBackend` 写 `cproxy-process.json`，停止前校验 PID、program 和 runtime | 防止 stale pidfile 误杀非 cproxy 进程 |
@@ -25,7 +25,7 @@
 
 | 领域 | Direct Evidence | 当前能力 |
 |---|---|---|
-| 键盘优先 | `CProxyApp.BINDINGS` 定义 `q`、`ctrl+r`、`[`、`]`、数字页签和 `escape`；`on_key()` 处理 tabbar、按钮、输入框、开关的焦点移动 | 主导航和表单页可用键盘完成 |
+| 键盘优先 | `CProxyApp.BINDINGS` 定义 `q`、`f5`、`[`、`]`、数字页签和 `escape`；`on_key()` 处理 tabbar、按钮、输入框、开关的焦点移动 | 主导航和表单页可用键盘完成 |
 | 概览页 | `DashboardScreen` 每 5 秒刷新 runtime、API、端口、Controller、PID、AI Route、traffic 和 connections | 有 TUI 首页健康视图 |
 | 策略组 | `ProxiesScreen` 支持组列表、节点列表、切换、延迟测试、restart 和 API 不可用时 runtime 只读视图 | 覆盖核心切换流程 |
 | Provider | `ProvidersScreen` 通过 `QueryService.list_proxy_providers()` 展示 `/providers/proxies`，支持选中 provider 后手动更新 | 覆盖报告要求的 Provider 手动更新 |
@@ -47,7 +47,7 @@
 | Unix socket 风险 | `APIBackend.controller_url()` 遇到 `external-controller-unix` 会拒绝并提示该控制面不校验 secret | 已显式 fail closed | 后续若必须支持 Unix socket，需要独立 ADR |
 | 实时流 | 当前日志来自本地文件 tail，traffic 通过 `/connections` 轮询；未看到 `/logs`、`/traffic`、`/memory` stream 客户端 | 高频流量和日志仍不是报告要求的实时流模型 | 作为增强项，不阻断当前 MVP |
 | 审计日志 | `write_audit_event()` 写 `cproxy-audit.jsonl`，`audit-journald: true` 时额外写 `systemd-cat` | 已有本地 JSONL 与可选 journald 审计 | 生产仍需定义保留周期 |
-| 危险动作确认 | 关闭全部连接已有二次确认；节点切换、restart、配置保存、shell rc 写入尚未统一二次确认或撤销 | 运维误操作成本较高 | Textual 测试只能覆盖部分确认策略，不能证明所有危险动作已统一 |
+| 危险动作确认 | 关闭全部连接、重启代理、丢弃未保存配置修改与写入 shell rc 均已具备二次确认；节点切换支持即时撤销/切回 | 运维误操作风险显著降低 | Textual 测试覆盖主要确认流 |
 | 包与供应链 | `.github/workflows/ci.yml` 覆盖 Python tests、shell tests、企业审计、`pip-audit`、SBOM、Scorecard 和 GA artifact smoke | 已有 CI 入口和本地 provenance/checksum 脚本 | 后续需要真实发布签名和包仓库 |
 | 可用性基线 | `tests/test_tui_app.py` 覆盖 80/120 列布局 smoke | 窄屏/标准宽度不会阻断主导航挂载 | 后续可补截图 golden |
 | 性能与压力 | `tests/test_ga_readiness.py` 覆盖 5000 条 connections 映射压力 smoke | 高频连接列表基础映射可测 | 后续可补长跑 soak |

@@ -9,14 +9,19 @@ description = "User-level CLI for managing Mihomo proxy workflows"
 requires-python = ">=3.11"
 dependencies = [
     "PyYAML>=6",
-    "h2>=4",
-    "cryptography>=42",
-    "utls>=2026.10.3",
 ]
 
 [project.optional-dependencies]
 tui = ["textual>=5.0"]
+keepalive = ["h2>=4", "cryptography>=42", "utls>=2026.10.3"]
 keyring = ["keyring>=24"]
+all = [
+    "textual>=5.0",
+    "h2>=4",
+    "cryptography>=42",
+    "utls>=2026.10.3",
+    "keyring>=24",
+]
 
 [project.scripts]
 cproxy = "cproxy.cli:main"

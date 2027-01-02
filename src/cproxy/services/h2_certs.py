@@ -6,6 +6,7 @@ Root CA 默认施加 critical X.509 `NameConstraints`（仅允许 AI 域名子�
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import ssl
@@ -18,7 +19,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from ..config import atomic_write_bytes, atomic_write_text
+from ..config import advisory_file_lock, atomic_write_bytes, atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 CLOUDCODE_HOST = "daily-cloudcode-pa.googleapis.com"
 ANTHROPIC_API_HOST = "api.anthropic.com"
@@ -100,13 +103,15 @@ def is_local_ca_trusted(
                 return True
         except Exception:
             continue
-    return (ca_crt.parent / "ca-trust.installed").is_file()
+    return False
 
 
 def _leaf_cert_needs_renewal(
     leaf_crt: Path,
     san_marker: Path,
     *,
+    leaf_key: Path | None = None,
+    ca_crt: Path | None = None,
     run_fn: Callable[..., Any] | None = None,
     subprocess_mod: Any = subprocess,
 ) -> bool:
@@ -119,12 +124,30 @@ def _leaf_cert_needs_renewal(
         return True
     try:
         from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
 
         cert = x509.load_pem_x509_certificate(leaf_crt.read_bytes())
         not_after = getattr(cert, "not_valid_after_utc", None)
         if not_after is None:
             not_after = cert.not_valid_after.replace(tzinfo=UTC)
-        return (not_after - datetime.now(UTC)) < timedelta(days=30)
+        if (not_after - datetime.now(UTC)) < timedelta(days=30):
+            return True
+        if leaf_key is not None and leaf_key.is_file():
+            priv = serialization.load_pem_private_key(leaf_key.read_bytes(), password=None)
+            cert_pub = cert.public_key().public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            priv_pub = priv.public_key().public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            if cert_pub != priv_pub:
+                return True
+        if ca_crt is not None and ca_crt.is_file():
+            ca_cert = x509.load_pem_x509_certificate(ca_crt.read_bytes())
+            if cert.issuer != ca_cert.subject:
+                return True
     except ImportError:
         pass
     except Exception:
@@ -381,6 +404,7 @@ def _generate_certs_with_openssl(
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=30.0,
                 **win_kw,
             )
             runner(
@@ -405,6 +429,7 @@ def _generate_certs_with_openssl(
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=30.0,
                 **win_kw,
             )
             if sys.platform != "win32":
@@ -459,6 +484,11 @@ def _install_system_ca_trust(
         return
 
     if not _is_posix_root():
+        if not is_local_ca_trusted(ca_crt, anchor_paths=anchor_paths):
+            logger.warning(
+                "local H2 keepalive CA (%s) is not trusted in system store; run installer as root or set SSL_CERT_FILE",
+                ca_crt,
+            )
         return
 
     rhel_dir = Path("/etc/pki/ca-trust/source/anchors")
@@ -469,8 +499,15 @@ def _install_system_ca_trust(
             need_update = not anchor_file.exists() or anchor_file.read_bytes() != ca_crt.read_bytes()
             if need_update:
                 shutil.copyfile(ca_crt, anchor_file)
-                runner(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                atomic_write_text(trust_marker, str(time.time()), mode=0o600)
+                try:
+                    os.chmod(anchor_file, 0o644)
+                except OSError:
+                    pass
+                proc = runner(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30.0)
+                if getattr(proc, "returncode", 1) == 0:
+                    atomic_write_text(trust_marker, str(time.time()), mode=0o600)
+                else:
+                    logger.warning("failed to update system CA trust with %s (rc=%s)", cmd[0], getattr(proc, "returncode", "?"))
             elif not trust_marker.exists():
                 atomic_write_text(trust_marker, str(anchor_file.stat().st_mtime), mode=0o600)
             break
@@ -502,53 +539,73 @@ def ensure_local_ca_and_leaf_cert(
     san_marker = tls_dir / "cloudcode.sans"
     trust_marker = tls_dir / "ca-trust.installed"
 
-    need_ca = not ca_crt.exists() or not ca_key.exists()
-    need_leaf = need_ca or not leaf_key.exists() or _leaf_cert_needs_renewal(
-        leaf_crt, san_marker, run_fn=run_fn, subprocess_mod=subprocess_mod
-    )
-
-    if need_ca or need_leaf:
-        ok = _generate_certs_with_cryptography(
-            ca_key,
-            ca_crt,
-            leaf_key,
-            leaf_crt,
-            need_ca=need_ca,
-            need_leaf=need_leaf,
+    with advisory_file_lock(tls_dir / ".certs.lock", timeout=30.0):
+        need_ca = not ca_crt.exists() or not ca_key.exists()
+        need_leaf = (
+            need_ca
+            or not leaf_key.exists()
+            or _leaf_cert_needs_renewal(
+                leaf_crt,
+                san_marker,
+                leaf_key=leaf_key,
+                ca_crt=ca_crt,
+                run_fn=run_fn,
+                subprocess_mod=subprocess_mod,
+            )
         )
-        if not ok:
-            _generate_certs_with_openssl(
-                tls_dir,
+
+        if need_ca or need_leaf:
+            ok = _generate_certs_with_cryptography(
                 ca_key,
                 ca_crt,
                 leaf_key,
                 leaf_crt,
                 need_ca=need_ca,
                 need_leaf=need_leaf,
+            )
+            if not ok:
+                _generate_certs_with_openssl(
+                    tls_dir,
+                    ca_key,
+                    ca_crt,
+                    leaf_key,
+                    leaf_crt,
+                    need_ca=need_ca,
+                    need_leaf=need_leaf,
+                    run_fn=run_fn,
+                    subprocess_mod=subprocess_mod,
+                )
+            atomic_write_text(san_marker, f"{LEAF_SAN_VERSION}\n", mode=0o644)
+            if need_ca:
+                trust_marker.unlink(missing_ok=True)
+
+        if sys.platform != "win32":
+            for key_path in (ca_key, leaf_key):
+                if key_path.exists():
+                    try:
+                        os.chmod(key_path, 0o600)
+                    except OSError:
+                        pass
+
+        if install_system_trust:
+            _install_system_ca_trust(
+                ca_crt,
+                trust_marker,
+                allow_user_prompt=allow_user_prompt,
+                anchor_paths=anchor_paths,
                 run_fn=run_fn,
                 subprocess_mod=subprocess_mod,
             )
-        atomic_write_text(san_marker, f"{LEAF_SAN_VERSION}\n", mode=0o644)
 
-    if sys.platform != "win32":
-        for key_path in (ca_key, leaf_key):
-            if key_path.exists():
-                try:
-                    os.chmod(key_path, 0o600)
-                except OSError:
-                    pass
-
-    if install_system_trust:
-        _install_system_ca_trust(
-            ca_crt,
-            trust_marker,
-            allow_user_prompt=allow_user_prompt,
-            anchor_paths=anchor_paths,
-            run_fn=run_fn,
-            subprocess_mod=subprocess_mod,
-        )
-
-    anchor_file = next((p for p in anchor_paths if p.exists()), None)
+    anchor_file = None
+    try:
+        target_der = ssl.PEM_cert_to_DER_cert(ca_crt.read_text(encoding="utf-8"))
+        for candidate in anchor_paths:
+            if candidate.is_file() and ssl.PEM_cert_to_DER_cert(candidate.read_text(encoding="utf-8")) == target_der:
+                anchor_file = candidate
+                break
+    except Exception:
+        anchor_file = None
 
     if anchor_file is not None:
         trust_mtime = anchor_file.stat().st_mtime

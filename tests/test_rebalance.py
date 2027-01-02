@@ -411,9 +411,9 @@ rules:
     gemini = next(g for g in data["proxy-groups"] if g["name"] == "AI-GEMINI")
     assert gemini["proxies"] == [
         "🇫🇷法国 01 | IEPL 1.7X | CM",
+        "🇰🇷韩国 01 | 1X",
         "🇩🇪德国 01 | IEPL 1.7X | CM",
         "🇬🇧英国 01 | IEPL 1.7X | CM",
-        "🇰🇷韩国 01 | 1X",
     ]
     assert gemini["url"] == "https://www.gstatic.com/generate_204"
     assert gemini["interval"] == 60

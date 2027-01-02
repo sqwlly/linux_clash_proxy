@@ -53,6 +53,9 @@ class AIRouteScreen(Widget):
                         yield Label("Gemini", classes="label-key")
                         yield Label("─", id="ai-route-gemini", classes="metric-value")
                     with Horizontal(classes="field-row"):
+                        yield Label("Claude", classes="label-key")
+                        yield Label("─", id="ai-route-claude", classes="metric-value")
+                    with Horizontal(classes="field-row"):
                         yield Label("备用", classes="label-key")
                         yield Label("─", id="ai-route-standby", classes="metric-value")
 
@@ -89,12 +92,13 @@ class AIRouteScreen(Widget):
         except (Exception, SystemExit) as exc:
             safe_call_from_thread(self, self._apply_route, None, coerce_worker_error(exc))
 
-    def _paint_route(self, *, mode: str, active: str, gemini: str, standby: str, chain: str) -> None:
-        """一次写完五个标签——三条分支（报错/未配置/正常）都要整屏刷新。"""
+    def _paint_route(self, *, mode: str, active: str, gemini: str, claude: str, standby: str, chain: str) -> None:
+        """一次写完六个标签——三条分支（报错/未配置/正常）都要整屏刷新。"""
         for widget_id, text in (
             ("#ai-route-mode", mode),
             ("#ai-route-active", active),
             ("#ai-route-gemini", gemini),
+            ("#ai-route-claude", claude),
             ("#ai-route-standby", standby),
             ("#ai-route-chain", chain),
         ):
@@ -105,7 +109,7 @@ class AIRouteScreen(Widget):
             return
         if error is not None or groups is None:
             label = "API 不可访问" if isinstance(error, APIUnavailableError) else f"错误: {escape_markup(error)}"
-            self._paint_route(mode=f"[#fb7185]{label}[/]", active=IDLE, gemini=IDLE, standby=IDLE, chain=IDLE)
+            self._paint_route(mode=f"[#fb7185]{label}[/]", active=IDLE, gemini=IDLE, claude=IDLE, standby=IDLE, chain=IDLE)
             return
         try:
             route = resolve_ai_route(groups)
@@ -114,6 +118,7 @@ class AIRouteScreen(Widget):
                     mode="[#8b98aa]尚未配置[/]",
                     active=IDLE,
                     gemini=IDLE,
+                    claude=IDLE,
                     standby=IDLE,
                     chain="[#8b98aa]请先生成运行配置[/]",
                 )
@@ -122,6 +127,7 @@ class AIRouteScreen(Widget):
                 mode=mode_markup(route),
                 active=exit_line_or_idle(route.active, groups),
                 gemini=exit_line_or_idle(route.gemini, groups),
+                claude=exit_line_or_idle(route.claude, groups),
                 standby=exit_line_or_idle(route.standby, groups),
                 chain=chain_markup(route),
             )
@@ -130,6 +136,7 @@ class AIRouteScreen(Widget):
                 mode=f"[#fb7185]错误: {escape_markup(e)}[/]",
                 active=IDLE,
                 gemini=IDLE,
+                claude=IDLE,
                 standby=IDLE,
                 chain=IDLE,
             )

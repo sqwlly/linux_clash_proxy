@@ -53,11 +53,13 @@ def test_dashboard_ai_cards_render_resolved_exit(ai_route_groups, tmp_path):
             active = str(dashboard.query_one("#dash-ai-active", Label).render())
             standby = str(dashboard.query_one("#dash-ai-standby", Label).render())
             gemini = str(dashboard.query_one("#dash-ai-gemini", Label).render())
+            claude = str(dashboard.query_one("#dash-ai-claude", Label).render())
 
             assert "兜底 · 优选池" in mode
             assert "→ -" not in active
             assert "AI-MANUAL → 🇰🇷韩国 01 IEPL 1.7X CM (140ms)" in active
             assert "140ms" in gemini
+            assert claude
             assert "─" not in active  # 旧实现在这里显示 `(─)`
             assert "AI-US → 🇺🇸美国 01 IEPL 1.7X CM (210ms)" in standby
 
